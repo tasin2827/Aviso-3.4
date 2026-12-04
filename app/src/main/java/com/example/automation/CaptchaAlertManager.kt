@@ -83,10 +83,17 @@ class CaptchaAlertManager(
     activateCaptcha(tabIndex = tabIndex, tabLabel = tabLabel, type = challengeType)
   }
 
+  private fun isSoundEligibleTab(tabIndex: Int): Boolean = tabIndex == 0 || tabIndex == 1
+
+  private fun hasActiveSoundEligibleCaptcha(): Boolean =
+    activeTabs.keys.any { isSoundEligibleTab(it) }
+
   private fun activateCaptcha(tabIndex: Int, tabLabel: String, type: String) {
     val prev = activeTabs.put(tabIndex, tabLabel to type)
     if (prev == null) {
-      silencedForCurrentCaptcha = false
+      if (isSoundEligibleTab(tabIndex)) {
+        silencedForCurrentCaptcha = false
+      }
       val level = if (tabLabel.startsWith("Surf")) LogLevel.SURF_WARN else LogLevel.WARN
       onLog(level, "⚠️ Captcha Detected ($type) on $tabLabel -> Engine PAUSED")
     }
@@ -99,13 +106,14 @@ class CaptchaAlertManager(
 
     val volPercent = volumeProvider().coerceIn(0, 100)
     CaptchaAlarmManager.setVolume(volPercent / 100f, appContext)
-    val shouldRing = !silencedForCurrentCaptcha && volPercent > 0
+    val hasYoutubeCaptcha = hasActiveSoundEligibleCaptcha()
+    val shouldRing = hasYoutubeCaptcha && !silencedForCurrentCaptcha && volPercent > 0
 
     _state.update {
       it.copy(
         isActive = true,
         isRinging = shouldRing,
-        isSilenced = silencedForCurrentCaptcha || volPercent <= 0,
+        isSilenced = !hasYoutubeCaptcha || silencedForCurrentCaptcha || volPercent <= 0,
         detectedType = primaryType,
         sourceTabLabel = primaryLabel,
         sourceTabIndex = primaryIdx,
@@ -116,6 +124,8 @@ class CaptchaAlertManager(
 
     if (shouldRing) {
       CaptchaAlarmManager.startAlarm(appContext)
+    } else if (!hasYoutubeCaptcha) {
+      CaptchaAlarmManager.stopAlarm()
     }
   }
 
@@ -131,10 +141,17 @@ class CaptchaAlertManager(
       onLog(LogLevel.SUCCESS, "Captcha cleared on ${removed.first}")
       onStateChanged()
     } else {
+      val hasYoutubeCaptcha = hasActiveSoundEligibleCaptcha()
+      if (!hasYoutubeCaptcha) {
+        silencedForCurrentCaptcha = false
+        CaptchaAlarmManager.stopAlarm()
+      }
       val primary = activeTabs.entries.first()
       val summary = activeTabs.values.joinToString(", ") { "${it.first}: ${it.second}" }
       _state.update {
         it.copy(
+          isRinging = if (hasYoutubeCaptcha) it.isRinging else false,
+          isSilenced = if (hasYoutubeCaptcha) it.isSilenced else true,
           detectedType = primary.value.second,
           sourceTabLabel = primary.value.first,
           sourceTabIndex = primary.key,
@@ -194,7 +211,7 @@ class CaptchaAlertManager(
         _state.update { it.copy(isRinging = false, isSilenced = true) }
         onStateChanged()
       }
-    } else if (activeTabs.isNotEmpty() && !silencedForCurrentCaptcha) {
+    } else if (hasActiveSoundEligibleCaptcha() && !silencedForCurrentCaptcha) {
       _state.update { it.copy(isRinging = true, isSilenced = false) }
       CaptchaAlarmManager.startAlarm(appContext)
       onStateChanged()
