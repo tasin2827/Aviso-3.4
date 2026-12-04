@@ -788,7 +788,7 @@ class AutomationEngine(
       val tasksCount = pageInfo.optInt("tasksCount", 0)
       val likeTasksCount =
         if (mode == AutomationTaskMode.YOUTUBE) pageInfo.optInt("likeTasksCount", 0) else 0
-      val sleepSec = 5
+      val sleepSec = _uiState.value.settings.emptyQueueSleepSeconds.coerceIn(2, 120)
       if (tasksCount <= 0 && likeTasksCount <= 0) {
         consecutiveLikeTasks = 0
         log(LogLevel.WARN, "No ${mode.label} tasks right now, refreshing in ${sleepSec}s...")
@@ -803,7 +803,7 @@ class AutomationEngine(
         if (!shouldStopDueToTimer()) {
           checkAndPauseIfCaptcha()
           webViewManager.loadUrl(0, startUrlForMode(mode))
-          delay(2500L)
+          delay(1500L)
         }
         continue
       }
@@ -922,9 +922,11 @@ class AutomationEngine(
       delay(800L)
     }
 
-    // Set Tab 1 to simulated background so Aviso's countdown timer can actually run
-    webViewManager.setMainTabFocused(false)
-    log(LogLevel.INFO, "[YT DEBUG] Tab1 hidden=true -> allowing Aviso countdown timer to finish")
+    if (preCheck?.optBoolean("hasConfirm", false) != true) {
+      // Set Tab 1 to simulated background so Aviso's countdown timer can actually run
+      webViewManager.setMainTabFocused(false)
+      log(LogLevel.INFO, "[YT DEBUG] Tab1 hidden=true -> allowing Aviso countdown timer to finish")
+    }
 
     for (poll in 0 until 30) {
       if (shouldStopDueToTimer()) {
@@ -1822,6 +1824,7 @@ class AutomationEngine(
   ): JSONObject? {
     val deadline = System.currentTimeMillis() + maxWaitMs
     var latest: JSONObject? = null
+    var emptyReadyPolls = 0
     while (System.currentTimeMillis() <= deadline && !shouldStopDueToTimer()) {
       val info = inspectMainPageJson(mode)
       if (info != null) {
@@ -1836,6 +1839,14 @@ class AutomationEngine(
         val likeCount = info.optInt("likeTasksCount", 0)
         if (ready && (isLogin || is404 || !isTarget || wrongTab || hasOrphan || count > 0 || likeCount > 0)) {
           return info
+        }
+        if (ready && isTarget) {
+          emptyReadyPolls++
+          if (emptyReadyPolls >= 2) {
+            return info
+          }
+        } else {
+          emptyReadyPolls = 0
         }
       }
       if (System.currentTimeMillis() + 400L > deadline) break

@@ -58,6 +58,7 @@ class SurfingEngine(
 
   @Volatile private var shouldGlobalStopProvider: () -> Boolean = { true }
   @Volatile private var bufferSecondsProvider: () -> Int = { 4 }
+  @Volatile private var emptySleepSecondsProvider: () -> Int = { 2 }
   @Volatile private var proxyConfigProvider: () -> ProxyConfig = { ProxyConfig() }
   @Volatile private var balanceProvider: () -> Double = { 0.0 }
   @Volatile private var onBalanceScraped: ((Double) -> Unit)? = null
@@ -96,6 +97,7 @@ class SurfingEngine(
   fun bindProviders(
     shouldGlobalStop: () -> Boolean,
     getBufferSeconds: () -> Int,
+    getEmptySleepSeconds: () -> Int = { 2 },
     getProxyConfig: () -> ProxyConfig,
     getCurrentBalance: () -> Double,
     onBalanceUpdate: (Double) -> Unit,
@@ -103,6 +105,7 @@ class SurfingEngine(
   ) {
     shouldGlobalStopProvider = shouldGlobalStop
     bufferSecondsProvider = getBufferSeconds
+    emptySleepSecondsProvider = getEmptySleepSeconds
     proxyConfigProvider = getProxyConfig
     balanceProvider = getCurrentBalance
     onBalanceScraped = onBalanceUpdate
@@ -405,18 +408,19 @@ class SurfingEngine(
           continue
         }
 
-        // Empty Queue Check -> wait 5 seconds & reload tasks-surf
+        // Empty Queue Check -> wait configured sleep seconds (default 2s) & reload tasks-surf
         if (tasksCount <= 0) {
+          val surfSleepSec = emptySleepSecondsProvider().coerceIn(2, 120)
           resetFailureTracking()
-          onLog(LogLevel.SURF_WARN, "0 surfing tasks under Просмотр сайтов -> refreshing in 5s")
-          for (sec in 5 downTo 1) {
+          onLog(LogLevel.SURF_WARN, "0 surfing tasks under Просмотр сайтов -> refreshing in ${surfSleepSec}s")
+          for (sec in surfSleepSec downTo 1) {
             if (shouldStopSurf()) break
             updateSurfLabel("SURF: Empty queue · Refresh in ${sec}s")
             delay(1000L)
           }
           if (!shouldStopSurf()) {
             webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
-            delay(2500L)
+            delay(1500L)
           }
           continue
         }
@@ -850,6 +854,7 @@ class SurfingEngine(
   private suspend fun inspectTasksSurfReady(maxWaitMs: Long = 6_000L): JSONObject? {
     val deadline = System.currentTimeMillis() + maxWaitMs
     var latest: JSONObject? = null
+    var emptyReadyPolls = 0
     while (System.currentTimeMillis() <= deadline && !shouldStopSurf()) {
       val info = inspectTasksSurfJson()
       if (info != null) {
@@ -862,6 +867,14 @@ class SurfingEngine(
         val count = info.optInt("tasksCount", 0)
         if (ready && (isLogin || is404 || !isTasksSurf || hasOrphan || count > 0)) {
           return info
+        }
+        if (ready && isTasksSurf) {
+          emptyReadyPolls++
+          if (emptyReadyPolls >= 2) {
+            return info
+          }
+        } else {
+          emptyReadyPolls = 0
         }
       }
       if (System.currentTimeMillis() + 400L > deadline) break

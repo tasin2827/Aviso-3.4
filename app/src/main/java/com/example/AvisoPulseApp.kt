@@ -70,6 +70,7 @@ class AppContainer(app: Application) {
       bindProviders(
         shouldGlobalStop = { !automationEngine.isSessionActive() },
         getBufferSeconds = { automationEngine.uiState.value.settings.bufferSeconds },
+        getEmptySleepSeconds = { automationEngine.uiState.value.settings.emptyQueueSleepSeconds },
         getProxyConfig = { automationEngine.uiState.value.proxyConfig },
         getCurrentBalance = {
           val surfBal = state.value.surfBalanceRub

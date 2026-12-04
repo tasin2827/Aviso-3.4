@@ -46,6 +46,7 @@ class SettingsRepository(private val context: Context) {
 
     val BUFFER_SECONDS = intPreferencesKey("buffer_seconds")
     val EMPTY_SLEEP_SECONDS = intPreferencesKey("empty_sleep_seconds")
+    val EMPTY_SLEEP_V2_SET = booleanPreferencesKey("empty_sleep_v2_set")
     val USER_AGENT_MODE = stringPreferencesKey("user_agent_mode")
     val TASK_MODE = stringPreferencesKey("task_mode")
     val CAPTCHA_ALERT_VOLUME = intPreferencesKey("captcha_alert_volume")
@@ -93,7 +94,12 @@ class SettingsRepository(private val context: Context) {
         settings =
           AutomationSettings(
             bufferSeconds = (prefs[Keys.BUFFER_SECONDS] ?: 4).coerceIn(2, 10),
-            emptyQueueSleepSeconds = (prefs[Keys.EMPTY_SLEEP_SECONDS] ?: 45).coerceIn(15, 180),
+            emptyQueueSleepSeconds =
+              if (prefs[Keys.EMPTY_SLEEP_V2_SET] == true) {
+                (prefs[Keys.EMPTY_SLEEP_SECONDS] ?: 2).coerceIn(2, 120)
+              } else {
+                2
+              },
             userAgentMode = uaMode,
             taskMode = taskMode,
             captchaAlertVolume = (prefs[Keys.CAPTCHA_ALERT_VOLUME] ?: 80).coerceIn(0, 100),
@@ -122,7 +128,8 @@ class SettingsRepository(private val context: Context) {
   suspend fun saveAutomationSettings(settings: AutomationSettings) {
     context.settingsDataStore.edit { prefs ->
       prefs[Keys.BUFFER_SECONDS] = settings.bufferSeconds.coerceIn(2, 10)
-      prefs[Keys.EMPTY_SLEEP_SECONDS] = settings.emptyQueueSleepSeconds.coerceIn(15, 180)
+      prefs[Keys.EMPTY_SLEEP_SECONDS] = settings.emptyQueueSleepSeconds.coerceIn(2, 120)
+      prefs[Keys.EMPTY_SLEEP_V2_SET] = true
       prefs[Keys.USER_AGENT_MODE] = settings.userAgentMode.name
       prefs[Keys.TASK_MODE] = settings.taskMode.name
       prefs[Keys.CAPTCHA_ALERT_VOLUME] = settings.captchaAlertVolume.coerceIn(0, 100)

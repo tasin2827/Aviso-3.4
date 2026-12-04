@@ -452,14 +452,14 @@ fun ProxySettingsScreen(
         )
       }
       Slider(
-        value = state.settings.emptyQueueSleepSeconds.toFloat(),
+        value = state.settings.emptyQueueSleepSeconds.coerceIn(2, 120).toFloat(),
         onValueChange = { v ->
           onUpdateSettings(
-            state.settings.copy(emptyQueueSleepSeconds = v.roundToInt().coerceIn(15, 120))
+            state.settings.copy(emptyQueueSleepSeconds = v.roundToInt().coerceIn(2, 120))
           )
         },
-        valueRange = 15f..120f,
-        steps = 20,
+        valueRange = 2f..120f,
+        steps = 117,
         colors =
           SliderDefaults.colors(
             thumbColor = CyberAccent,

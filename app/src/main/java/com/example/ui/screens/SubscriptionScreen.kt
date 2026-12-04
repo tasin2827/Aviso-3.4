@@ -6,7 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -109,6 +112,9 @@ import com.example.ui.theme.CyberTextSecondary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.cyberOutlinedTextFieldColors
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -841,9 +847,8 @@ private fun PaymentSheetContent(
   var isCompressingImage by remember { mutableStateOf(false) }
   var localFormError by remember { mutableStateOf<String?>(null) }
 
-  val photoPickerLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-      if (uri == null) return@rememberLauncherForActivityResult
+  val handlePickedUri: (Uri?) -> Unit = { uri ->
+    if (uri != null) {
       localFormError = null
       isCompressingImage = true
       scope.launch {
@@ -861,6 +866,17 @@ private fun PaymentSheetContent(
           screenshotSizeKb = result.sizeKb
         }
       }
+    }
+  }
+
+  val photoPickerLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+      handlePickedUri(uri)
+    }
+
+  val fallbackContentPickerLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+      handlePickedUri(uri)
     }
 
   val pkgTitle =
@@ -967,9 +983,13 @@ private fun PaymentSheetContent(
 
       ShimmerSmallButton(
         onClick = {
-          photoPickerLauncher.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-          )
+          runCatching {
+            photoPickerLauncher.launch(
+              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+          }.onFailure {
+            runCatching { fallbackContentPickerLauncher.launch("image/*") }
+          }
         },
         enabled = !isBusy && !isCompressingImage,
         borderTint = CyberAmber.copy(alpha = 0.75f),
@@ -1170,58 +1190,198 @@ private data class CompressedScreenshotResult(
 )
 
 private fun compressScreenshotToBase64(context: Context, uri: Uri): CompressedScreenshotResult? {
-  return runCatching {
-    val resolver = context.contentResolver
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openInputStream(uri)?.use { input ->
-      BitmapFactory.decodeStream(input, null, bounds)
-    } ?: return null
-
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-    val maxDim = 800
-    var sampleSize = 1
-    while ((bounds.outWidth / sampleSize) > maxDim * 2 || (bounds.outHeight / sampleSize) > maxDim * 2) {
-      sampleSize *= 2
+  var tempFile: File? = null
+  return try {
+    tempFile = File.createTempFile("binance_ss_", ".img", context.cacheDir)
+    val copied = copyUriToTempFile(context, uri, tempFile)
+    if (!copied || tempFile.length() <= 0L) {
+      return null
     }
 
-    val decodeOpts = BitmapFactory.Options().apply {
-      inSampleSize = sampleSize
-      inPreferredConfig = Bitmap.Config.RGB_565
-    }
-    val decoded =
-      resolver.openInputStream(uri)?.use { input ->
-        BitmapFactory.decodeStream(input, null, decodeOpts)
-      } ?: return null
+    val decoded = decodeBitmapFromFile(tempFile, maxDim = 960) ?: return null
+    val rgbBitmap = ensureSoftwareRgbBitmap(decoded)
 
-    val w = decoded.width
-    val h = decoded.height
-    val scaled =
-      if (w > maxDim || h > maxDim) {
-        val ratio = minOf(maxDim.toFloat() / w.toFloat(), maxDim.toFloat() / h.toFloat())
-        val targetW = (w * ratio).toInt().coerceAtLeast(1)
-        val targetH = (h * ratio).toInt().coerceAtLeast(1)
-        Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
-          if (it !== decoded) decoded.recycle()
-        }
-      } else {
-        decoded
-      }
-
+    var workBitmap = rgbBitmap
     var jpegBytes = ByteArray(0)
-    for (quality in listOf(70, 62, 52, 42, 32)) {
-      val baos = ByteArrayOutputStream()
-      scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-      jpegBytes = baos.toByteArray()
-      if (jpegBytes.size <= 105_000) break
+    val scaleSteps = listOf(1.0f, 0.78f, 0.60f, 0.45f)
+    val qualities = listOf(78, 65, 50, 38, 28)
+
+    for (scale in scaleSteps) {
+      val candidate =
+        if (scale >= 0.99f) {
+          workBitmap
+        } else {
+          val tw = (rgbBitmap.width * scale).toInt().coerceAtLeast(1)
+          val th = (rgbBitmap.height * scale).toInt().coerceAtLeast(1)
+          Bitmap.createScaledBitmap(rgbBitmap, tw, th, true)
+        }
+      for (q in qualities) {
+        val baos = ByteArrayOutputStream()
+        if (candidate.compress(Bitmap.CompressFormat.JPEG, q, baos)) {
+          jpegBytes = baos.toByteArray()
+          if (jpegBytes.size in 1..120_000) {
+            workBitmap = candidate
+            break
+          }
+        }
+      }
+      if (jpegBytes.size in 1..120_000) {
+        if (workBitmap !== rgbBitmap) {
+          rgbBitmap.recycle()
+        }
+        break
+      }
+      if (candidate !== rgbBitmap && candidate !== workBitmap) {
+        candidate.recycle()
+      }
     }
 
     if (jpegBytes.isEmpty()) return null
     val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-    val preview = scaled.asImageBitmap()
+    val preview = workBitmap.asImageBitmap()
     val sizeKb = ((jpegBytes.size + 1023) / 1024).coerceAtLeast(1)
     CompressedScreenshotResult(base64 = base64, preview = preview, sizeKb = sizeKb)
-  }.getOrNull()
+  } catch (_: Throwable) {
+    null
+  } finally {
+    runCatching { tempFile?.delete() }
+  }
+}
+
+private fun copyUriToTempFile(context: Context, uri: Uri, dest: File): Boolean {
+  val resolver = context.contentResolver
+
+  fun copyStream(stream: InputStream): Boolean {
+    dest.outputStream().use { out ->
+      val buf = ByteArray(16 * 1024)
+      var total = 0L
+      while (true) {
+        val n = stream.read(buf)
+        if (n == -1) break
+        if (n > 0) {
+          out.write(buf, 0, n)
+          total += n
+        }
+      }
+      out.flush()
+      return total > 0L
+    }
+  }
+
+  runCatching {
+    resolver.openInputStream(uri)?.use { input ->
+      if (copyStream(input)) return true
+    }
+  }
+
+  runCatching {
+    resolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.use { afd ->
+      afd.createInputStream().use { input ->
+        if (copyStream(input)) return true
+      }
+    }
+  }
+
+  runCatching {
+    resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+      afd.createInputStream().use { input ->
+        if (copyStream(input)) return true
+      }
+    }
+  }
+
+  runCatching {
+    resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+      FileInputStream(pfd.fileDescriptor).use { input ->
+        if (copyStream(input)) return true
+      }
+    }
+  }
+
+  if (uri.scheme.equals("file", ignoreCase = true)) {
+    val path = uri.path
+    if (!path.isNullOrBlank()) {
+      runCatching {
+        File(path).inputStream().use { input ->
+          if (copyStream(input)) return true
+        }
+      }
+    }
+  }
+
+  return false
+}
+
+private fun decodeBitmapFromFile(file: File, maxDim: Int): Bitmap? {
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    val decodedByImageDecoder =
+      runCatching {
+        val source = ImageDecoder.createSource(file)
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+          decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          decoder.isMutableRequired = false
+          val w = info.size.width
+          val h = info.size.height
+          if (w > 0 && h > 0 && (w > maxDim || h > maxDim)) {
+            val ratio = minOf(maxDim.toFloat() / w.toFloat(), maxDim.toFloat() / h.toFloat())
+            decoder.setTargetSize(
+              (w * ratio).toInt().coerceAtLeast(1),
+              (h * ratio).toInt().coerceAtLeast(1),
+            )
+          }
+        }
+      }.getOrNull()
+    if (decodedByImageDecoder != null) return decodedByImageDecoder
+  }
+
+  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+  BitmapFactory.decodeFile(file.absolutePath, bounds)
+  if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+    val streamBmp =
+      runCatching {
+        file.inputStream().buffered().use { BitmapFactory.decodeStream(it) }
+      }.getOrNull() ?: return null
+    return scaleDownIfNeeded(streamBmp, maxDim)
+  }
+
+  var sampleSize = 1
+  while ((bounds.outWidth / sampleSize) > maxDim * 2 || (bounds.outHeight / sampleSize) > maxDim * 2) {
+    sampleSize *= 2
+  }
+  val opts = BitmapFactory.Options().apply {
+    inSampleSize = sampleSize
+    inPreferredConfig = Bitmap.Config.ARGB_8888
+  }
+  val decoded =
+    BitmapFactory.decodeFile(file.absolutePath, opts)
+      ?: file.inputStream().buffered().use { BitmapFactory.decodeStream(it, null, opts) }
+      ?: return null
+  return scaleDownIfNeeded(decoded, maxDim)
+}
+
+private fun scaleDownIfNeeded(bitmap: Bitmap, maxDim: Int): Bitmap {
+  val w = bitmap.width
+  val h = bitmap.height
+  if (w <= maxDim && h <= maxDim) return bitmap
+  val ratio = minOf(maxDim.toFloat() / w.toFloat(), maxDim.toFloat() / h.toFloat())
+  val targetW = (w * ratio).toInt().coerceAtLeast(1)
+  val targetH = (h * ratio).toInt().coerceAtLeast(1)
+  return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true).also {
+    if (it !== bitmap) bitmap.recycle()
+  }
+}
+
+private fun ensureSoftwareRgbBitmap(bitmap: Bitmap): Bitmap {
+  val needsFlatten =
+    bitmap.hasAlpha() ||
+      (bitmap.config != Bitmap.Config.ARGB_8888 && bitmap.config != Bitmap.Config.RGB_565)
+  if (!needsFlatten) return bitmap
+  val out = Bitmap.createBitmap(bitmap.width.coerceAtLeast(1), bitmap.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+  val canvas = Canvas(out)
+  canvas.drawColor(android.graphics.Color.WHITE)
+  canvas.drawBitmap(bitmap, 0f, 0f, null)
+  bitmap.recycle()
+  return out
 }
 
 @Composable

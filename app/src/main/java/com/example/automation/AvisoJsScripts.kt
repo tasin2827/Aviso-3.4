@@ -491,7 +491,7 @@ object AvisoJsScripts {
     (function() {
       try {
         window.__avisoPendingYtConfirm = null;
-        var needles = ['подтвердить просмотр', 'confirm viewing', 'продолжить просмотр', 'continue watching'];
+        var needles = ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'продолжить просмотр', 'continue watching'];
         function isExcludedAction(txt, el) {
           var cls = ((el && el.className) ? String(el.className) : '').toLowerCase();
           if (txt.indexOf('жалоба') >= 0 || txt.indexOf('скрыть') >= 0 || txt.indexOf('бан') >= 0 ||
@@ -554,7 +554,8 @@ object AvisoJsScripts {
         var rowEl = rowId ? document.getElementById(rowId) : null;
         if (rowEl) {
           target = findConfirmInRoot(rowEl);
-        } else {
+        }
+        if (!target) {
           target = findConfirmInRoot(document);
         }
         if (target) {
@@ -621,7 +622,7 @@ object AvisoJsScripts {
           var rect = el.getBoundingClientRect();
           return rect.width > 0 && rect.height > 0;
         }
-        var confirmNeedles = ['подтвердить просмотр', 'confirm viewing'];
+        var confirmNeedles = ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like'];
         var continueNeedles = ['продолжить просмотр', 'continue watching'];
         
         var all = document.querySelectorAll('button, a, input[type="button"], input[type="submit"], [role="button"], span, div');

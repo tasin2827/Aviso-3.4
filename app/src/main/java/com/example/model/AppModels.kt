@@ -57,7 +57,7 @@ enum class AutomationTaskMode(val label: String, val startUrl: String) {
 
 data class AutomationSettings(
   val bufferSeconds: Int = 4,
-  val emptyQueueSleepSeconds: Int = 45,
+  val emptyQueueSleepSeconds: Int = 2,
   val userAgentMode: UserAgentMode = UserAgentMode.MOBILE_ANDROID,
   val taskMode: AutomationTaskMode = AutomationTaskMode.YOUTUBE,
   val captchaAlertVolume: Int = 80,
