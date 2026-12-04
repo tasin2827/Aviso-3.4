@@ -1,0 +1,6 @@
+{
+  "name": "Aviso Pro",
+  "description": "Background WebView automation engine with built-in SOCKS5/HTTP/HTTPS proxy tunnel and cyber-violet analytics dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

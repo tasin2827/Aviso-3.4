@@ -1,0 +1,891 @@
+package com.example.automation
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.SystemClock
+import com.example.data.SettingsRepository
+import com.example.data.StatsRepository
+import com.example.model.AutomationTaskMode
+import com.example.model.LogLevel
+import com.example.model.ProxyConfig
+import com.example.proxy.ProxyManager
+import com.example.webview.WebViewManager
+import java.util.Locale
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.random.Random
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException as CoroutineCancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+data class SurfingRuntimeState(
+  val surfEnabled: Boolean = false,
+  val surfRunning: Boolean = false,
+  val surfStateLabel: String = "Surf idle",
+  val surfElapsedSec: Int = 0,
+  val surfTargetSec: Int = 0,
+  val surfSessionTasks: Int = 0,
+  val surfSessionEarningsRub: Double = 0.0,
+  val surfBalanceRub: Double = -1.0,
+)
+
+class SurfingEngine(
+  private val appContext: Context,
+  private val settingsRepository: SettingsRepository,
+  private val statsRepository: StatsRepository,
+  private val proxyManager: ProxyManager,
+  private val webViewManager: WebViewManager,
+  private val captchaAlertManager: CaptchaAlertManager? = null,
+  private val onLog: (LogLevel, String) -> Unit,
+) {
+  private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+  private val _state = MutableStateFlow(SurfingRuntimeState())
+  val state: StateFlow<SurfingRuntimeState> = _state.asStateFlow()
+
+  private var surfLoopJob: Job? = null
+
+  @Volatile private var shouldGlobalStopProvider: () -> Boolean = { true }
+  @Volatile private var bufferSecondsProvider: () -> Int = { 4 }
+  @Volatile private var proxyConfigProvider: () -> ProxyConfig = { ProxyConfig() }
+  @Volatile private var balanceProvider: () -> Double = { 0.0 }
+  @Volatile private var onBalanceScraped: ((Double) -> Unit)? = null
+  @Volatile private var onNotifyUpdate: (() -> Unit)? = null
+
+  @Volatile private var localOverrideEnabled: Boolean? = null
+  @Volatile private var taskModeSurf: Boolean = false
+
+  init {
+    scope.launch {
+      settingsRepository.configFlow.collect { persisted ->
+        val modeSurf = persisted.settings.taskMode == AutomationTaskMode.SURFING
+        taskModeSurf = modeSurf
+        val enabled = persisted.surfEnabled
+        val override = localOverrideEnabled
+        if (override != null) {
+          if (enabled == override) {
+            localOverrideEnabled = null
+          } else {
+            return@collect
+          }
+        }
+        _state.update { cur ->
+          cur.copy(
+            surfEnabled = enabled,
+            surfStateLabel =
+              if (cur.surfRunning) cur.surfStateLabel
+              else if (enabled || modeSurf) "Surf standby"
+              else "Surf idle",
+          )
+        }
+      }
+    }
+  }
+
+  fun bindProviders(
+    shouldGlobalStop: () -> Boolean,
+    getBufferSeconds: () -> Int,
+    getProxyConfig: () -> ProxyConfig,
+    getCurrentBalance: () -> Double,
+    onBalanceUpdate: (Double) -> Unit,
+    onNotificationUpdate: () -> Unit,
+  ) {
+    shouldGlobalStopProvider = shouldGlobalStop
+    bufferSecondsProvider = getBufferSeconds
+    proxyConfigProvider = getProxyConfig
+    balanceProvider = getCurrentBalance
+    onBalanceScraped = onBalanceUpdate
+    onNotifyUpdate = onNotificationUpdate
+  }
+
+  fun isSurfEnabled(): Boolean = _state.value.surfEnabled
+
+  fun isSurfActive(): Boolean = _state.value.surfEnabled || taskModeSurf
+
+  fun isSurfRunning(): Boolean = surfLoopJob?.isActive == true
+
+  fun setSurfEnabled(enabled: Boolean) {
+    localOverrideEnabled = enabled
+    _state.update { cur ->
+      cur.copy(
+        surfEnabled = enabled,
+        surfStateLabel =
+          if (cur.surfRunning && (enabled || taskModeSurf)) cur.surfStateLabel
+          else if (enabled || taskModeSurf) "Surf standby"
+          else "Surf idle",
+      )
+    }
+    scope.launch { settingsRepository.saveSurfEnabled(enabled) }
+    onLog(LogLevel.SURF, if (enabled) "Parallel Surfing enabled (Surf: ON)" else "Parallel Surfing disabled (Surf: OFF)")
+    onNotifyUpdate?.invoke()
+  }
+
+  fun applyPersistedFlags(surfEnabled: Boolean, isSurfTaskMode: Boolean) {
+    taskModeSurf = isSurfTaskMode
+    localOverrideEnabled = surfEnabled
+    _state.update { cur ->
+      cur.copy(
+        surfEnabled = surfEnabled,
+        surfStateLabel =
+          if (cur.surfRunning) cur.surfStateLabel
+          else if (surfEnabled || isSurfTaskMode) "Surf standby"
+          else "Surf idle",
+      )
+    }
+  }
+
+  fun startSurfing(resetCounters: Boolean = true) {
+    if (surfLoopJob?.isActive == true) return
+    if (!isSurfActive()) return
+
+    _state.update {
+      it.copy(
+        surfRunning = true,
+        surfStateLabel = "SURF: Starting tasks-surf...",
+        surfElapsedSec = 0,
+        surfTargetSec = 0,
+        surfSessionTasks = if (resetCounters) 0 else it.surfSessionTasks,
+        surfSessionEarningsRub = if (resetCounters) 0.0 else it.surfSessionEarningsRub,
+      )
+    }
+    webViewManager.setBackgroundKeepAlive(true)
+    webViewManager.ensureActiveTimers()
+    onLog(LogLevel.SURF, "Surfing engine started on Surf Main & Surf Viewer (aviso.bz/tasks-surf)")
+    onNotifyUpdate?.invoke()
+
+    surfLoopJob =
+      scope.launch {
+        try {
+          runSurfingLoop()
+        } catch (_: CancellationException) {
+          // Stopped by user, Surf toggle OFF, or global Hour Timer
+        } finally {
+          scope.launch(NonCancellable) {
+            runCatching { webViewManager.loadUrl(3, "about:blank") }
+          }
+          _state.update {
+            it.copy(
+              surfRunning = false,
+              surfStateLabel = if (isSurfActive()) "Surf standby" else "Surf idle",
+              surfElapsedSec = 0,
+              surfTargetSec = 0,
+            )
+          }
+          onNotifyUpdate?.invoke()
+        }
+      }
+  }
+
+  fun stopSurfing() {
+    surfLoopJob?.cancel()
+    surfLoopJob = null
+    scope.launch(NonCancellable) {
+      runCatching { webViewManager.loadUrl(3, "about:blank") }
+    }
+    _state.update {
+      it.copy(
+        surfRunning = false,
+        surfStateLabel = if (isSurfActive()) "Surf standby" else "Surf idle",
+        surfElapsedSec = 0,
+        surfTargetSec = 0,
+      )
+    }
+    onLog(LogLevel.SURF, "Surfing engine stopped")
+    onNotifyUpdate?.invoke()
+  }
+
+  private fun shouldStopSurf(): Boolean {
+    return !isSurfActive() || shouldGlobalStopProvider()
+  }
+
+  private class SurfWatchdogTimeoutException : RuntimeException()
+
+  private suspend fun checkAndPauseIfCaptcha() {
+    val alertMgr = captchaAlertManager ?: return
+    if (!alertMgr.isPausedForCaptcha()) return
+    updateSurfLabel("SURF: Paused (Captcha detected)")
+    while (!shouldStopSurf() && alertMgr.isPausedForCaptcha()) {
+      delay(500L)
+    }
+  }
+
+  private suspend fun runSurfWithPauseAwareWatchdog(
+    limitMs: Long,
+    block: suspend () -> Unit,
+  ) = coroutineScope {
+    var activeMs = 0L
+    val taskJob = launch { block() }
+    val wdJob =
+      launch {
+        while (taskJob.isActive) {
+          delay(500L)
+          if (captchaAlertManager?.isPausedForCaptcha() != true) {
+            activeMs += 500L
+            if (activeMs >= limitMs) {
+              taskJob.cancel(CoroutineCancellationException("SurfWatchdogTimeout"))
+              throw SurfWatchdogTimeoutException()
+            }
+          }
+        }
+      }
+    try {
+      taskJob.join()
+    } finally {
+      wdJob.cancel()
+    }
+  }
+
+  private suspend fun runSurfingLoop() {
+    var needsInitialNav = true
+    var lastFailedKey = ""
+    var lastFailStreak = 0
+    val skippedKeysThisPage = mutableSetOf<String>()
+    var viewingWaitRetries = 0
+
+    fun registerTaskFailure(taskKey: String) {
+      if (taskKey.isBlank()) return
+      if (taskKey == lastFailedKey) {
+        lastFailStreak++
+      } else {
+        lastFailedKey = taskKey
+        lastFailStreak = 1
+      }
+      if (lastFailStreak >= 2) {
+        skippedKeysThisPage.add(taskKey)
+        lastFailStreak = 0
+        onLog(LogLevel.SURF_WARN, "Row '$taskKey' failed twice -> skipping to next Surfing row")
+      }
+    }
+
+    fun resetFailureTracking() {
+      lastFailedKey = ""
+      lastFailStreak = 0
+      skippedKeysThisPage.clear()
+    }
+
+    while (!shouldStopSurf()) {
+      try {
+        checkAndPauseIfCaptcha()
+        waitForSurfConnectivityAndProxy()
+        if (shouldStopSurf()) break
+        webViewManager.resumeTimersOnly()
+
+        // Step 1: Load Surfing Page (surfMainWebView = tab 2)
+        updateSurfLabel("SURF [1]: Inspecting aviso.bz/tasks-surf...")
+        if (needsInitialNav) {
+          val initial = inspectTasksSurfJson()
+          if (initial == null || !initial.optBoolean("isTasksSurfPage", false)) {
+            webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+            delay(900L)
+          }
+          needsInitialNav = false
+        }
+
+        val pageInfo = inspectTasksSurfReady(maxWaitMs = 6_000L)
+        if (pageInfo == null) {
+          onLog(LogLevel.SURF_WARN, "DOM inspection empty -> reloading tasks-surf")
+          webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+          delay(3500L)
+          continue
+        }
+
+        if (pageInfo.optBoolean("isLoginPage", false)) {
+          updateSurfLabel("SURF: Login required on aviso.bz")
+          onLog(LogLevel.SURF_WARN, "Login required -> waiting for session on aviso.bz")
+          while (!shouldStopSurf()) {
+            delay(3000L)
+            val recheck = inspectTasksSurfJson()
+            if (recheck != null && !recheck.optBoolean("isLoginPage", false)) {
+              onLog(LogLevel.SURF, "Login detected -> resuming tasks-surf")
+              break
+            }
+          }
+          continue
+        }
+
+        val scrapedBal = pageInfo.optDouble("balanceRub", -1.0)
+        if (scrapedBal >= 0.0) {
+          _state.update { it.copy(surfBalanceRub = scrapedBal) }
+          onBalanceScraped?.invoke(scrapedBal)
+        }
+
+        val is404 = pageInfo.optBoolean("is404", false)
+        val isTasksSurf = pageInfo.optBoolean("isTasksSurfPage", false)
+        if (is404 || !isTasksSurf) {
+          onLog(
+            LogLevel.SURF,
+            if (is404) "404 detected -> navigating Серфинг -> tasks-surf"
+            else "Not on tasks-surf -> navigating sidebar Серфинг",
+          )
+          var navRes = webViewManager.evaluateJs(2, SurfingJsScripts.NAVIGATE_SIDEBAR_TO_TASKS_SURF)
+          if (navRes == "expanded_earn") {
+            delay(600L)
+            navRes = webViewManager.evaluateJs(2, SurfingJsScripts.NAVIGATE_SIDEBAR_TO_TASKS_SURF)
+          }
+          if (!navRes.startsWith("clicked")) {
+            webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+          }
+          delay(3000L)
+          viewingWaitRetries = 0
+          continue
+        }
+
+        // Step 2: Check for any active/pending Surfing task or orphan Confirm BEFORE clicking a new task
+        val activeTaskCheckRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
+        val activeTaskCheck = runCatching { JSONObject(activeTaskCheckRaw) }.getOrNull()
+        val hasActiveInProgress =
+          pageInfo.optBoolean("hasOrphanConfirm", false) ||
+            activeTaskCheck?.optBoolean("inProgress", false) == true ||
+            activeTaskCheck?.optBoolean("hasConfirm", false) == true
+        if (hasActiveInProgress) {
+          val activeRowHint = activeTaskCheck?.optString("activeRowId", "").orEmpty()
+          val finished = waitForActiveSurfTaskToFinishAndConfirm(activeRowHint)
+          if (finished) {
+            resetFailureTracking()
+          }
+          continue
+        }
+
+        // Ensure Просмотр сайтов / Browsing websites section is rendered
+        val hasViewingSection = pageInfo.optBoolean("hasViewingSitesSection", false)
+        if (!hasViewingSection) {
+          viewingWaitRetries++
+          if (viewingWaitRetries <= 3) {
+            updateSurfLabel("SURF [1]: Waiting for Просмотр сайтов...")
+            delay(1500L)
+          } else {
+            viewingWaitRetries = 0
+            onLog(LogLevel.SURF_WARN, "Просмотр сайтов section not rendered -> reloading tasks-surf")
+            webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+            delay(3000L)
+          }
+          continue
+        }
+        viewingWaitRetries = 0
+
+        // Select first unskipped row under Просмотр сайтов / Browsing websites
+        val rowsArray = pageInfo.optJSONArray("rows")
+        var selectedRowId = ""
+        var selectedTitle = ""
+        var selectedTimerSec = -1
+        if (rowsArray != null) {
+          for (idx in 0 until rowsArray.length()) {
+            val rowObj = rowsArray.optJSONObject(idx) ?: continue
+            val rId = rowObj.optString("rowId", "")
+            val rTitle = rowObj.optString("title", "")
+            val rKey = rId.ifBlank { rTitle }
+            if (rKey.isNotBlank() && skippedKeysThisPage.contains(rKey)) continue
+            selectedRowId = rId
+            selectedTitle = rTitle
+            selectedTimerSec = rowObj.optInt("timerSec", -1)
+            break
+          }
+        }
+
+        val tasksCount = pageInfo.optInt("tasksCount", 0)
+        if (tasksCount > 0 && selectedRowId.isBlank() && selectedTitle.isBlank()) {
+          // All visible rows were skipped due to repeated failures; reload fresh list once
+          skippedKeysThisPage.clear()
+          lastFailedKey = ""
+          lastFailStreak = 0
+          onLog(LogLevel.SURF_WARN, "All visible rows failed repeatedly -> refreshing tasks-surf")
+          webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+          delay(3000L)
+          continue
+        }
+
+        // Empty Queue Check -> wait 45 seconds & reload tasks-surf
+        if (tasksCount <= 0) {
+          resetFailureTracking()
+          onLog(LogLevel.SURF_WARN, "0 surfing tasks under Просмотр сайтов -> waiting 45s")
+          for (sec in 45 downTo 1) {
+            if (shouldStopSurf()) break
+            updateSurfLabel("SURF: Empty queue · Retry in ${sec}s")
+            delay(1000L)
+          }
+          if (!shouldStopSurf()) {
+            webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+            delay(3000L)
+          }
+          continue
+        }
+
+        // Step 3: Parse exact timer from /(\d+)\s*(?:сек|sec)/i (fallback 20s) + safety buffer (>=5s)
+        val parsedRawSec =
+          if (selectedTimerSec > 0) selectedTimerSec else pageInfo.optInt("firstTaskTimerSec", -1)
+        val extractedSec = if (parsedRawSec > 0) parsedRawSec else 20
+        val bufferSec = bufferSecondsProvider().coerceAtLeast(5)
+        val targetSurfSec = extractedSec + bufferSec
+        onLog(
+          LogLevel.SURF,
+          "Parsed ${extractedSec}s" +
+            (if (parsedRawSec <= 0) " (fallback)" else "") +
+            " + ${bufferSec}s buffer = ${targetSurfSec}s",
+        )
+
+        val selectedKey = selectedRowId.ifBlank { selectedTitle }
+
+        // Watchdog wraps single cycle (targetSurfSec + 65s), freezing on Captcha
+        val watchdogMs = (targetSurfSec + 65) * 1000L
+        var cycleSuccess = false
+        try {
+          runSurfWithPauseAwareWatchdog(watchdogMs) {
+            cycleSuccess =
+              executeSurfCycle(
+                targetSurfSec = targetSurfSec,
+                targetRowId = selectedRowId,
+                skippedKeys = skippedKeysThisPage.toList(),
+              )
+          }
+          if (cycleSuccess) {
+            resetFailureTracking()
+          } else {
+            registerTaskFailure(selectedKey)
+          }
+        } catch (_: SurfWatchdogTimeoutException) {
+          onLog(LogLevel.SURF_WARN, "Watchdog exceeded ${targetSurfSec + 65}s -> checking active task & resetting Surf tabs")
+          statsRepository.recordError()
+          registerTaskFailure(selectedKey)
+          webViewManager.loadUrl(3, "about:blank")
+          webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+          delay(3500L)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          onLog(
+            LogLevel.SURF_WARN,
+            "Cycle error: ${e.message ?: e.javaClass.simpleName} -> reloading tasks-surf",
+          )
+          statsRepository.recordError()
+          registerTaskFailure(selectedKey)
+          webViewManager.loadUrl(3, "about:blank")
+          webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+          delay(3000L)
+        }
+
+        // Loop jitter (1.5s - 2.0s)
+        if (!shouldStopSurf()) {
+          val jitterMs = Random.nextLong(1500L, 2001L)
+          updateSurfLabel("SURF: Next task in ${jitterMs}ms...")
+          delay(jitterMs)
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (t: Throwable) {
+        onLog(LogLevel.SURF_WARN, "Loop recovered: ${t.message ?: t.javaClass.simpleName}")
+        delay(3000L)
+      }
+    }
+  }
+
+  private suspend fun executeSurfCycle(
+    targetSurfSec: Int,
+    targetRowId: String,
+    skippedKeys: List<String>,
+  ): Boolean {
+    // Prepare Surf Viewer & recover proxy bridge before opening next Surfing link
+    webViewManager.prepareViewerForNextTask(isSurf = true)
+
+    // Step 3: Locate & click blue task title link under Просмотр сайтов / Browsing websites ONCE
+    updateSurfLabel("SURF: Clicking task link...")
+    val prevViewerTs = webViewManager.surfViewerOpenedTimestamp.value
+    val locateScript = AvisoJsScripts.locateSurfTaskJs(targetRowId = targetRowId, skipKeys = skippedKeys)
+    val locRaw = webViewManager.evaluateJs(2, locateScript)
+    val locJson = runCatching { JSONObject(locRaw) }.getOrNull()
+    if (locJson == null || !locJson.optBoolean("found", false)) {
+      onLog(LogLevel.SURF_WARN, "Failed to locate task row -> reloading tasks-surf")
+      webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+      delay(2500L)
+      return false
+    }
+
+    val activeRowId = locJson.optString("rowId", targetRowId)
+    val titleText = locJson.optString("text", "surf task")
+    delay(80L)
+    val taskCx = locJson.optDouble("centerX", 0.0).toFloat()
+    val taskCy = locJson.optDouble("centerY", 0.0).toFloat()
+    val taskVw = locJson.optDouble("vw", 0.0).toFloat()
+    val taskVh = locJson.optDouble("vh", 0.0).toFloat()
+    val taskTapped = webViewManager.performNativeTap(2, taskCx, taskCy, taskVw, taskVh)
+    if (!taskTapped) {
+      val fallbackClick = webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_TASK_ONCE)
+      if (!fallbackClick.startsWith("clicked")) {
+        onLog(LogLevel.SURF_WARN, "Task click failed for '$titleText' -> reloading tasks-surf")
+        webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+        delay(2500L)
+        return false
+      }
+    }
+    onLog(LogLevel.SURF, "Clicked task '$titleText' (row=$activeRowId)")
+
+    fun hasSurfViewerLoadedTarget(): Boolean =
+      webViewManager.surfViewerOpenedTimestamp.value > prevViewerTs &&
+        webViewManager.surfViewerUrl.value.startsWith("http", ignoreCase = true)
+
+    // Wait up to 5 seconds for surfViewerWebView to actually receive the opened target URL BEFORE starting countdown
+    val inlineScript = AvisoJsScripts.clickSurfInlineStartJs(activeRowId)
+    var clickedInline = false
+    for (w in 0 until 20) {
+      if (shouldStopSurf()) return false
+      if (hasSurfViewerLoadedTarget()) break
+      if (w == 2 || w == 6 || w == 12) {
+        val inlineRes = webViewManager.evaluateJs(2, inlineScript)
+        if (inlineRes.startsWith("clicked:")) {
+          clickedInline = true
+          onLog(LogLevel.SURF, "Clicked inline start ($inlineRes)")
+        }
+      }
+      delay(250L)
+    }
+
+    // Retry once if Surf Viewer did not receive a target URL within 5s
+    // First verify the current task didn't already start/enter countdown on tasks-surf
+    var startedInPlace = false
+    if (!hasSurfViewerLoadedTarget()) {
+      val preRetryActiveRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
+      val preRetryActive = runCatching { JSONObject(preRetryActiveRaw) }.getOrNull()
+      if (preRetryActive?.optBoolean("inProgress", false) == true ||
+        preRetryActive?.optBoolean("hasConfirm", false) == true
+      ) {
+        startedInPlace = true
+        onLog(LogLevel.SURF, "Task '$titleText' already in progress on tasks-surf -> waiting completion")
+      } else {
+        onLog(LogLevel.SURF_WARN, "Surf Viewer did not open within 5s -> recovering proxy & retrying")
+        webViewManager.prepareViewerForNextTask(isSurf = true)
+        val inlineRes = webViewManager.evaluateJs(2, inlineScript)
+        if (inlineRes.startsWith("clicked:")) {
+          clickedInline = true
+          onLog(LogLevel.SURF, "Clicked inline start on retry ($inlineRes)")
+        } else {
+          val retryRaw =
+            webViewManager.evaluateJs(
+              2,
+              AvisoJsScripts.locateSurfTaskJs(
+                targetRowId = activeRowId,
+                skipKeys = skippedKeys,
+                strictTargetOnly = activeRowId.isNotBlank(),
+              ),
+            )
+          val retryJson = runCatching { JSONObject(retryRaw) }.getOrNull()
+          if (retryJson?.optBoolean("found", false) == true) {
+            delay(80L)
+            // If native tap was tried first, prefer direct JS click on retry; otherwise try native tap then JS click
+            val retryClicked =
+              if (taskTapped) {
+                webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_TASK_ONCE).startsWith("clicked")
+              } else {
+                val rx = retryJson.optDouble("centerX", 0.0).toFloat()
+                val ry = retryJson.optDouble("centerY", 0.0).toFloat()
+                val rvw = retryJson.optDouble("vw", 0.0).toFloat()
+                val rvh = retryJson.optDouble("vh", 0.0).toFloat()
+                webViewManager.performNativeTap(2, rx, ry, rvw, rvh) ||
+                  webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_TASK_ONCE).startsWith("clicked")
+              }
+            if (retryClicked) {
+              delay(400L)
+              val postRetryInline = webViewManager.evaluateJs(2, inlineScript)
+              if (postRetryInline.startsWith("clicked:")) {
+                onLog(LogLevel.SURF, "Clicked inline start after retry ($postRetryInline)")
+              }
+            }
+          }
+        }
+        for (w in 0 until 14) {
+          if (shouldStopSurf()) return false
+          if (hasSurfViewerLoadedTarget()) break
+          delay(250L)
+        }
+      }
+    }
+
+    if (!hasSurfViewerLoadedTarget() && !startedInPlace) {
+      val postRetryActiveRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
+      val postRetryActive = runCatching { JSONObject(postRetryActiveRaw) }.getOrNull()
+      if (postRetryActive?.optBoolean("inProgress", false) == true ||
+        postRetryActive?.optBoolean("hasConfirm", false) == true
+      ) {
+        startedInPlace = true
+      } else {
+        onLog(LogLevel.SURF_WARN, "Surf Viewer failed to receive URL for '$titleText' -> skipping cleanly")
+        return false
+      }
+    }
+
+    // Step 5: Keep surfViewerWebView open & untouched while surfMainWebView counts down cleanly
+    _state.update {
+      it.copy(
+        surfElapsedSec = 0,
+        surfTargetSec = targetSurfSec,
+        surfStateLabel = "SURF: 0s / ${targetSurfSec}s",
+      )
+    }
+    var elapsed = 1
+    while (elapsed <= targetSurfSec && !shouldStopSurf()) {
+      val tickStart = SystemClock.elapsedRealtime()
+      checkAndPauseIfCaptcha()
+      if (shouldStopSurf()) return false
+      if (elapsed == 1 || elapsed % 5 == 0) {
+        webViewManager.resumeTimersOnly()
+      }
+      _state.update {
+        it.copy(
+          surfElapsedSec = elapsed,
+          surfTargetSec = targetSurfSec,
+          surfStateLabel = "SURF: ${elapsed}s / ${targetSurfSec}s",
+        )
+      }
+      onNotifyUpdate?.invoke()
+      val tickCost = (SystemClock.elapsedRealtime() - tickStart).coerceAtLeast(0L)
+      delay((1000L - tickCost).coerceAtLeast(250L))
+      if (captchaAlertManager?.isPausedForCaptcha() != true) {
+        elapsed++
+      }
+    }
+
+    // Step 6: Poll up to 20s (500ms) until Confirm Viewing is visibly rendered & ENABLED, then click ONCE
+    webViewManager.notifySurfReturnToMain()
+    updateSurfLabel("SURF: Waiting for Подтвердить просмотр...")
+    val prevBalance = balanceProvider()
+    var confirmed = false
+    val locateConfirmScript = AvisoJsScripts.locateSurfConfirmJs(activeRowId)
+    for (i in 0 until 40) {
+      if (shouldStopSurf()) break
+      checkAndPauseIfCaptcha()
+      if (shouldStopSurf()) break
+      val locConfirmRaw = webViewManager.evaluateJs(2, locateConfirmScript)
+      val locConfirmJson = runCatching { JSONObject(locConfirmRaw) }.getOrNull()
+      if (locConfirmJson?.optBoolean("found", false) == true && locConfirmJson.optBoolean("enabled", false)) {
+        delay(80L)
+        val inFrame = locConfirmJson.optBoolean("inFrame", false)
+        val cx = locConfirmJson.optDouble("centerX", 0.0).toFloat()
+        val cy = locConfirmJson.optDouble("centerY", 0.0).toFloat()
+        val vw = locConfirmJson.optDouble("vw", 0.0).toFloat()
+        val vh = locConfirmJson.optDouble("vh", 0.0).toFloat()
+        val tapped = if (!inFrame) webViewManager.performNativeTap(2, cx, cy, vw, vh) else false
+        var clickedOk = tapped
+        var clickedText = locConfirmJson.optString("text", "Подтвердить просмотр")
+        if (!tapped) {
+          val jsClickRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_CONFIRM_ONCE)
+          val jsClickJson = runCatching { JSONObject(jsClickRaw) }.getOrNull()
+          clickedOk = jsClickJson?.optBoolean("clicked", false) == true
+          val jt = jsClickJson?.optString("text", "").orEmpty()
+          if (jt.isNotBlank()) clickedText = jt
+        }
+        if (clickedOk) {
+          confirmed = true
+          onLog(LogLevel.SURF, "Clicked '$clickedText' once -> waiting 3s & refreshing Surf Main")
+          delay(3000L)
+          break
+        }
+      }
+      delay(500L)
+    }
+
+    if (confirmed) {
+      val preReloadBanner = inspectTasksSurfJson()?.optBoolean("hasTaskCompleted", false) == true
+      updateSurfLabel("SURF: Refreshing Surf Main after confirm...")
+      onLog(LogLevel.SURF, "Refreshing Surf Main after confirm...")
+      webViewManager.reload(2)
+      val afterInfo = awaitSurfPostReload()
+      recordSurfCompletion(previousBalance = prevBalance, bannerSeenAlready = preReloadBanner, preInspected = afterInfo)
+    } else {
+      onLog(LogLevel.SURF_WARN, "Подтвердить просмотр not ready within 20s -> skipping & reloading")
+      webViewManager.loadUrl(3, "about:blank")
+      webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
+      delay(1500L)
+      _state.update { it.copy(surfElapsedSec = 0, surfTargetSec = 0) }
+      onNotifyUpdate?.invoke()
+      return false
+    }
+
+    // ONLY AFTER clicking ONCE, waiting 3s, refreshing Surf Main, and updating SF # + balance: clear surfViewerWebView
+    _state.update { it.copy(surfElapsedSec = 0, surfTargetSec = 0) }
+    webViewManager.loadUrl(3, "about:blank")
+    webViewManager.notifySurfReturnToMain()
+    onNotifyUpdate?.invoke()
+    return true
+  }
+
+  private suspend fun waitForActiveSurfTaskToFinishAndConfirm(activeRowHint: String): Boolean {
+    updateSurfLabel("SURF: Finishing active task before next...")
+    onLog(LogLevel.SURF, "Active Surfing task in progress -> waiting to finish & confirm before next task")
+    val prevBalance = balanceProvider()
+    val locateConfirmScript = AvisoJsScripts.locateSurfConfirmJs(activeRowHint)
+    for (poll in 0 until 90) {
+      if (shouldStopSurf()) return false
+      checkAndPauseIfCaptcha()
+      if (shouldStopSurf()) return false
+      if (poll % 10 == 0) {
+        webViewManager.resumeTimersOnly()
+      }
+
+      val locRaw = webViewManager.evaluateJs(2, locateConfirmScript)
+      val locJson = runCatching { JSONObject(locRaw) }.getOrNull()
+      if (locJson?.optBoolean("found", false) == true && locJson.optBoolean("enabled", false)) {
+        delay(80L)
+        val inFrame = locJson.optBoolean("inFrame", false)
+        val cx = locJson.optDouble("centerX", 0.0).toFloat()
+        val cy = locJson.optDouble("centerY", 0.0).toFloat()
+        val vw = locJson.optDouble("vw", 0.0).toFloat()
+        val vh = locJson.optDouble("vh", 0.0).toFloat()
+        val tapped = if (!inFrame) webViewManager.performNativeTap(2, cx, cy, vw, vh) else false
+        var clickedOk = tapped
+        if (!tapped) {
+          val jsClickRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_CONFIRM_ONCE)
+          val jsClickJson = runCatching { JSONObject(jsClickRaw) }.getOrNull()
+          clickedOk = jsClickJson?.optBoolean("clicked", false) == true
+        }
+        if (clickedOk) {
+          onLog(LogLevel.SURF, "Active/orphan task confirmed -> refreshing Surf Main")
+          delay(3000L)
+          val bannerSeen = inspectTasksSurfJson()?.optBoolean("hasTaskCompleted", false) == true
+          updateSurfLabel("SURF: Refreshing Surf Main after confirm...")
+          webViewManager.reload(2)
+          val afterInfo = awaitSurfPostReload()
+          recordSurfCompletion(previousBalance = prevBalance, bannerSeenAlready = bannerSeen, preInspected = afterInfo)
+          webViewManager.loadUrl(3, "about:blank")
+          return true
+        }
+      }
+
+      val checkRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
+      val checkJson = runCatching { JSONObject(checkRaw) }.getOrNull()
+      val stillBusy =
+        checkJson?.optBoolean("inProgress", false) == true ||
+          checkJson?.optBoolean("hasConfirm", false) == true
+      if (!stillBusy) {
+        return false
+      }
+      delay(1000L)
+    }
+    return false
+  }
+
+  private suspend fun awaitSurfPostReload(): JSONObject? {
+    delay(1200L)
+    var latest: JSONObject? = null
+    for (i in 0 until 9) {
+      if (shouldStopSurf()) break
+      val info = inspectTasksSurfJson()
+      if (info != null) {
+        latest = info
+        if (info.optString("readyState", "complete") != "loading") {
+          return info
+        }
+      }
+      delay(400L)
+    }
+    return latest
+  }
+
+  private suspend fun recordSurfCompletion(
+    previousBalance: Double,
+    bannerSeenAlready: Boolean = false,
+    preInspected: JSONObject? = null,
+  ) {
+    var afterInfo = preInspected ?: inspectTasksSurfJson()
+    if (afterInfo != null && afterInfo.optString("readyState", "complete") == "loading") {
+      delay(800L)
+      afterInfo = inspectTasksSurfJson()
+    }
+    val newBalance = afterInfo?.optDouble("balanceRub", -1.0) ?: -1.0
+    val completedBanner =
+      bannerSeenAlready || (afterInfo?.optBoolean("hasTaskCompleted", false) == true)
+    val delta =
+      if (newBalance >= 0.0 && previousBalance > 0.0 && newBalance >= previousBalance) {
+        (newBalance - previousBalance).coerceAtMost(5.0)
+      } else {
+        0.0
+      }
+
+    if (newBalance >= 0.0) {
+      onBalanceScraped?.invoke(newBalance)
+      settingsRepository.saveLastBalance(newBalance)
+    }
+    statsRepository.recordTaskCompletion(delta)
+
+    var newCount = 0
+    _state.update { cur ->
+      newCount = cur.surfSessionTasks + 1
+      cur.copy(
+        surfSessionTasks = newCount,
+        surfSessionEarningsRub = cur.surfSessionEarningsRub + delta,
+        surfBalanceRub = if (newBalance >= 0.0) newBalance else cur.surfBalanceRub,
+      )
+    }
+    val balStr =
+      if (newBalance >= 0.0) String.format(Locale.US, "%.2f", newBalance)
+      else String.format(Locale.US, "%.2f", previousBalance)
+    val deltaStr = String.format(Locale.US, "%.3f", delta)
+    val badge = if (completedBanner) "Задача выполнена · " else ""
+    onLog(LogLevel.SURF, "Task confirmed! ${badge}SF #$newCount · Balance: $balStr ₽ (+$deltaStr ₽)")
+    onNotifyUpdate?.invoke()
+  }
+
+  private suspend fun waitForSurfConnectivityAndProxy() {
+    while (!shouldStopSurf()) {
+      val hasNet = isNetworkAvailable()
+      val proxyCfg = proxyConfigProvider()
+      val proxyBlocked = proxyCfg.enabled && proxyManager.isLeakProtectionBlocking()
+      if (!hasNet || proxyBlocked) {
+        updateSurfLabel(if (!hasNet) "SURF: Waiting network..." else "SURF: Proxy locked...")
+        delay(10_000L)
+        continue
+      }
+      break
+    }
+  }
+
+  private suspend fun inspectTasksSurfReady(maxWaitMs: Long = 6_000L): JSONObject? {
+    val deadline = System.currentTimeMillis() + maxWaitMs
+    var latest: JSONObject? = null
+    while (System.currentTimeMillis() <= deadline && !shouldStopSurf()) {
+      val info = inspectTasksSurfJson()
+      if (info != null) {
+        latest = info
+        val ready = info.optString("readyState", "complete") != "loading"
+        val isLogin = info.optBoolean("isLoginPage", false)
+        val is404 = info.optBoolean("is404", false)
+        val isTasksSurf = info.optBoolean("isTasksSurfPage", false)
+        val hasOrphan = info.optBoolean("hasOrphanConfirm", false)
+        val count = info.optInt("tasksCount", 0)
+        if (ready && (isLogin || is404 || !isTasksSurf || hasOrphan || count > 0)) {
+          return info
+        }
+      }
+      if (System.currentTimeMillis() + 400L > deadline) break
+      delay(400L)
+    }
+    return latest
+  }
+
+  private suspend fun inspectTasksSurfJson(): JSONObject? {
+    val raw = webViewManager.evaluateJs(2, SurfingJsScripts.INSPECT_TASKS_SURF_PAGE, timeoutMs = 5_000L)
+    if (raw.isBlank()) return null
+    return runCatching { JSONObject(raw) }.getOrNull()
+  }
+
+  private fun updateSurfLabel(label: String) {
+    if (_state.value.surfStateLabel == label) return
+    _state.update { it.copy(surfStateLabel = label) }
+    onNotifyUpdate?.invoke()
+  }
+
+  private fun isNetworkAvailable(): Boolean {
+    val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+    val network = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(network) ?: return false
+    return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+  }
+}

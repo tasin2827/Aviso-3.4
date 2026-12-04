@@ -1,0 +1,717 @@
+package com.example.data
+
+import android.content.Context
+import android.os.SystemClock
+import com.example.config.AppConfig
+import com.example.model.AuthGateState
+import com.example.model.PaymentMethod
+import com.example.model.PaymentRequest
+import com.example.model.PaymentStatus
+import com.example.model.PlanType
+import com.example.model.SubscriptionGateState
+import com.example.model.UserProfile
+import com.example.security.DeviceSecurityHelper
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+class SubscriptionGatekeeper(
+  private val appContext: Context,
+  val authRepository: AuthRepository,
+  val subscriptionRepository: SubscriptionRepository,
+) {
+  private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+  private val _authState = MutableStateFlow<AuthGateState>(
+    runCatching {
+      authRepository.currentUser()?.let {
+        AuthGateState.Authenticated(it.uid, it.email.orEmpty())
+      }
+    }.getOrNull() ?: AuthGateState.Unauthenticated
+  )
+  val authState: StateFlow<AuthGateState> = _authState.asStateFlow()
+
+  private val _gateState = MutableStateFlow(SubscriptionGateState())
+  val gateState: StateFlow<SubscriptionGateState> = _gateState.asStateFlow()
+
+  private var userListenerJob: Job? = null
+  private var paymentListenerJob: Job? = null
+  private var packagesListenerJob: Job? = null
+  private var countdownTickerJob: Job? = null
+  private var serviceExpiryMonitorJob: Job? = null
+
+  @Volatile var onStopEngineDueToPlanExpired: (() -> Unit)? = null
+  @Volatile var onStopEngineDueToDeviceKick: ((String) -> Unit)? = null
+
+  private val localDeviceId: String by lazy { authRepository.getPersistentDeviceId() }
+
+  init {
+    observeAuth()
+  }
+
+  private fun observeAuth() {
+    scope.launch {
+      authRepository.authStateFlow().collect { user ->
+        if (user == null) {
+          cancelUserListeners()
+          _authState.value = AuthGateState.Unauthenticated
+          _gateState.update { cur ->
+            SubscriptionGateState(
+              isLoading = false,
+              forceLogoutReason = cur.forceLogoutReason,
+              expiredNoticePending = false,
+            )
+          }
+        } else {
+          authRepository.awaitAuthBootstrapIfPending()
+          if (authRepository.currentUser()?.uid != user.uid) {
+            return@collect
+          }
+          _authState.value = AuthGateState.Authenticated(user.uid, user.email.orEmpty())
+          startUserSession(user.uid, user.email.orEmpty())
+        }
+      }
+    }
+  }
+
+  private fun cancelUserListeners() {
+    userListenerJob?.cancel()
+    userListenerJob = null
+    paymentListenerJob?.cancel()
+    paymentListenerJob = null
+    packagesListenerJob?.cancel()
+    packagesListenerJob = null
+    countdownTickerJob?.cancel()
+    countdownTickerJob = null
+  }
+
+  private fun startUserSession(uid: String, email: String) {
+    cancelUserListeners()
+    _gateState.update {
+      it.copy(
+        isLoading = true,
+        forceLogoutReason = null,
+      )
+    }
+
+    userListenerJob =
+      scope.launch {
+        if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
+          val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
+          onStopEngineDueToDeviceKick?.invoke(reason)
+          _gateState.update {
+            it.copy(isLoading = false, isPlanActive = false, forceLogoutReason = reason)
+          }
+          authRepository.signOut()
+          return@launch
+        }
+        var deviceCheckFailure: Throwable? = null
+        withContext(Dispatchers.IO) {
+          try {
+            withTimeoutOrNull(5000L) {
+              authRepository.verifyStrictDeviceLockAndUpdateSession(uid, email)
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Throwable) {
+            deviceCheckFailure = e
+          }
+          if (deviceCheckFailure is SecurityException) {
+            val reason = deviceCheckFailure?.localizedMessage ?: AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
+            onStopEngineDueToDeviceKick?.invoke(reason)
+            _gateState.update {
+              it.copy(isLoading = false, isPlanActive = false, forceLogoutReason = reason)
+            }
+            authRepository.signOut()
+            return@withContext
+          }
+          runCatching {
+            withTimeoutOrNull(4500L) {
+              subscriptionRepository.syncServerTime(uid)
+            }
+          }
+          val deviceUsed =
+            runCatching {
+              withTimeoutOrNull(8000L) {
+                subscriptionRepository.hasDeviceUsedTrial(localDeviceId)
+              }
+            }.getOrNull()?.getOrElse { true } ?: true
+
+          val freshProfile =
+            runCatching {
+              withTimeoutOrNull(4500L) {
+                subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
+              }
+            }.getOrNull()
+
+          val freshPackages =
+            runCatching {
+              withTimeoutOrNull(6500L) {
+                subscriptionRepository.fetchPackagesFromServer()
+              }
+            }.getOrNull()
+
+          val freshReq =
+            runCatching {
+              withTimeoutOrNull(4500L) {
+                subscriptionRepository.fetchLatestPaymentRequestFromServer(uid).getOrNull()
+              }
+            }.getOrNull()
+
+          if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
+            runCatching {
+              subscriptionRepository.syncApprovedPaymentToUserProfile(
+                uid,
+                freshReq,
+                freshPackages ?: _gateState.value.packages,
+              )
+            }
+          }
+
+          _gateState.update { cur ->
+            cur.copy(
+              isLoading = false,
+              userProfile = freshProfile ?: cur.userProfile,
+              latestPaymentRequest = freshReq ?: cur.latestPaymentRequest,
+              packages = freshPackages ?: cur.packages,
+              trialAvailableForDevice = !deviceUsed,
+              serverTimeSynced = (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) > 0L,
+            )
+          }
+          recomputePlanWindow()
+        }
+
+        subscriptionRepository
+          .observeUserProfile(uid)
+          .catch { e ->
+            if (e is CancellationException) throw e
+            _gateState.update {
+              it.copy(
+                isLoading = false,
+                snackbarMessage = e.localizedMessage ?: "Failed to sync account status.",
+              )
+            }
+          }
+          .collect { profile ->
+            handleProfileSnapshot(uid, profile)
+          }
+      }
+
+    packagesListenerJob =
+      scope.launch {
+        subscriptionRepository
+          .observePackages()
+          .catch { e ->
+            if (e is CancellationException) throw e
+          }
+          .collect { livePackages ->
+            _gateState.update { it.copy(packages = livePackages) }
+            recomputePlanWindow()
+          }
+      }
+
+    paymentListenerJob =
+      scope.launch {
+        subscriptionRepository
+          .observeLatestPaymentRequest(uid)
+          .catch { e ->
+            if (e is CancellationException) throw e
+          }
+          .collect { latestReq ->
+            handlePaymentSnapshot(uid, latestReq)
+          }
+      }
+
+    countdownTickerJob =
+      scope.launch {
+        while (isActive) {
+          delay(1000L)
+          recomputePlanWindow()
+        }
+      }
+  }
+
+  private suspend fun handleProfileSnapshot(uid: String, profile: UserProfile?) {
+    if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
+      val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
+      onStopEngineDueToDeviceKick?.invoke(reason)
+      _gateState.update {
+        it.copy(
+          isLoading = false,
+          isPlanActive = false,
+          forceLogoutReason = reason,
+        )
+      }
+      authRepository.signOut()
+      return
+    }
+    val effectiveBoundDevice =
+      profile?.boundDeviceId?.takeIf { it.isNotBlank() }
+        ?: profile?.activeDeviceId?.takeIf { it.isNotBlank() }
+    val expectedSessionToken = authRepository.currentSessionToken()
+    val tokenMismatch =
+      !expectedSessionToken.isNullOrBlank() &&
+        profile != null &&
+        profile.activeSessionToken.isNotBlank() &&
+        profile.activeSessionToken != expectedSessionToken
+
+    if (profile != null &&
+      ((effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) || tokenMismatch)
+    ) {
+      val reason =
+        if (effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) {
+          AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
+        } else {
+          "Session expired: account opened in another session."
+        }
+      onStopEngineDueToDeviceKick?.invoke(reason)
+      _gateState.update {
+        it.copy(
+          isLoading = false,
+          isPlanActive = false,
+          forceLogoutReason = reason,
+        )
+      }
+      authRepository.signOut()
+      return
+    }
+
+    if ((subscriptionRepository.currentTrueServerTimeMs() ?: 0L) <= 0L) {
+      subscriptionRepository.syncServerTime(uid)
+    }
+
+    _gateState.update { cur ->
+      cur.copy(
+        isLoading = false,
+        userProfile = profile,
+        serverTimeSynced = (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) > 0L,
+      )
+    }
+    recomputePlanWindow()
+  }
+
+  private fun handlePaymentSnapshot(uid: String, latestReq: PaymentRequest?) {
+    _gateState.update { it.copy(latestPaymentRequest = latestReq) }
+    recomputePlanWindow()
+
+    if (latestReq != null && PaymentStatus.fromRaw(latestReq.status) == PaymentStatus.APPROVED) {
+      val currentPackages = _gateState.value.packages
+      scope.launch(Dispatchers.IO) {
+        runCatching {
+          subscriptionRepository.syncApprovedPaymentToUserProfile(uid, latestReq, currentPackages)
+        }
+      }
+    }
+  }
+
+  private fun recomputePlanWindow() {
+    val cur = _gateState.value
+    val profile = cur.userProfile
+    val latestReq = cur.latestPaymentRequest
+    val trueServerMs = subscriptionRepository.currentTrueServerTimeMs()
+    val hasValidServerClock = trueServerMs != null && trueServerMs > 0L
+    val evalNowMs = if (hasValidServerClock) trueServerMs!! else System.currentTimeMillis()
+
+    // 1. Profile-based subscription window
+    val profilePlan = PlanType.fromRaw(profile?.planType)
+    val profileExpiresMs = profile?.expiresAt?.toDate()?.time
+    val profileRemaining =
+      if (profileExpiresMs != null && profileExpiresMs > 0L && profilePlan != PlanType.NONE) {
+        (profileExpiresMs - evalNowMs).coerceAtLeast(0L)
+      } else {
+        0L
+      }
+
+    // 2. Approved payment request self-healing window
+    val isReqApproved =
+      latestReq != null && PaymentStatus.fromRaw(latestReq.status) == PaymentStatus.APPROVED
+    val reqPlan =
+      if (isReqApproved) {
+        when (val parsed = PlanType.fromRaw(latestReq!!.packageType)) {
+          PlanType.NONE -> PlanType.DAYS_15
+          else -> parsed
+        }
+      } else {
+        PlanType.NONE
+      }
+
+    val explicitReqExpiresMs = latestReq?.expiresAt?.toDate()?.time
+    val reqExpiresMs =
+      if (isReqApproved) {
+        if (explicitReqExpiresMs != null && explicitReqExpiresMs > 0L) {
+          explicitReqExpiresMs
+        } else {
+          val durationDays =
+            latestReq?.durationDays?.takeIf { it > 0 }
+              ?: cur.packages.forType(latestReq?.packageType ?: "15d").durationDays
+          val reqDurationMs = durationDays * 86_400_000L
+          val reqStartMs =
+            latestReq?.approvedAt?.toDate()?.time
+              ?: latestReq?.updatedAt?.toDate()?.time
+              ?: latestReq?.createdAt?.toDate()?.time
+              ?: evalNowMs
+          reqStartMs + reqDurationMs
+        }
+      } else {
+        null
+      }
+
+    val reqRemaining =
+      if (reqExpiresMs != null && reqExpiresMs > 0L) {
+        (reqExpiresMs - evalNowMs).coerceAtLeast(0L)
+      } else {
+        0L
+      }
+
+    // Determine effective active plan and remaining duration:
+    // Once users/{uid} has synced lastApprovedRequestId == latestReq.id, treat users/{uid} as
+    // authoritative so Admin edits (extend, shorten, revoke, plan change) take effect immediately.
+    val requestAlreadySyncedToProfile =
+      isReqApproved && profile != null && profile.lastApprovedRequestId == latestReq!!.id
+    val (effectivePlan, effectiveRemaining) =
+      if (requestAlreadySyncedToProfile) {
+        if (profileRemaining > 0L) profilePlan to profileRemaining else PlanType.NONE to 0L
+      } else {
+        when {
+          profileRemaining > 0L && profileRemaining >= reqRemaining -> profilePlan to profileRemaining
+          reqRemaining > 0L -> reqPlan to reqRemaining
+          profileRemaining > 0L -> profilePlan to profileRemaining
+          else -> PlanType.NONE to 0L
+        }
+      }
+
+    val nowActive = effectivePlan != PlanType.NONE && effectiveRemaining > 0L
+    // Avoid false expiration before true server clock is synced (> 0L)
+    val justExpired = cur.isPlanActive && !nowActive && hasValidServerClock
+
+    if (nowActive != cur.isPlanActive ||
+      effectiveRemaining != cur.remainingMs ||
+      effectivePlan != cur.activePlanType
+    ) {
+      _gateState.update {
+        it.copy(
+          isPlanActive = nowActive,
+          activePlanType = if (nowActive) effectivePlan else PlanType.NONE,
+          remainingMs = effectiveRemaining,
+          expiredNoticePending = if (justExpired) true else it.expiredNoticePending,
+        )
+      }
+    }
+
+    if (justExpired) {
+      onStopEngineDueToPlanExpired?.invoke()
+    }
+  }
+
+  fun startServiceMonitoring() {
+    if (serviceExpiryMonitorJob?.isActive == true) return
+    serviceExpiryMonitorJob =
+      scope.launch {
+        var cycle = 0
+        while (isActive) {
+          val authUser = authRepository.currentUser()
+          if (authUser == null) {
+            onStopEngineDueToDeviceKick?.invoke("Session signed out.")
+            break
+          }
+          // Every 2 minutes (or if offset missing), re-sync server time cleanly via Source.SERVER
+          if (cycle % 4 == 0 || (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) <= 0L) {
+            subscriptionRepository.syncServerTime(authUser.uid)
+          }
+          recomputePlanWindow()
+
+          val cur = _gateState.value
+          val profile = cur.userProfile
+          val effectiveBoundDevice =
+            profile?.boundDeviceId?.takeIf { it.isNotBlank() }
+              ?: profile?.activeDeviceId?.takeIf { it.isNotBlank() }
+          val expectedSessionToken = authRepository.currentSessionToken()
+          val tokenMismatch =
+            !expectedSessionToken.isNullOrBlank() &&
+              profile != null &&
+              profile.activeSessionToken.isNotBlank() &&
+              profile.activeSessionToken != expectedSessionToken
+
+          if (DeviceSecurityHelper.isClonedEnvironment(appContext) ||
+            (profile != null &&
+              ((effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) || tokenMismatch))
+          ) {
+            val reason =
+              when {
+                DeviceSecurityHelper.isClonedEnvironment(appContext) -> DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
+                effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId ->
+                  AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
+                else -> "Session expired: account opened in another session."
+              }
+            onStopEngineDueToDeviceKick?.invoke(reason)
+            _gateState.update { it.copy(forceLogoutReason = reason, isPlanActive = false) }
+            authRepository.signOut()
+            break
+          }
+
+          val serverTimeReady = (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) > 0L
+          val gateSnapshot = _gateState.value
+          val hasLoadedAccountData =
+            !gateSnapshot.isLoading &&
+              (gateSnapshot.userProfile != null || gateSnapshot.latestPaymentRequest != null)
+          if (serverTimeReady && hasLoadedAccountData && !gateSnapshot.isPlanActive) {
+            _gateState.update {
+              it.copy(isPlanActive = false, remainingMs = 0L, expiredNoticePending = true)
+            }
+            onStopEngineDueToPlanExpired?.invoke()
+            break
+          }
+
+          cycle++
+          delay(AppConfig.EXPIRY_CHECK_INTERVAL_MS)
+        }
+      }
+  }
+
+  fun stopServiceMonitoring() {
+    serviceExpiryMonitorJob?.cancel()
+    serviceExpiryMonitorJob = null
+  }
+
+  fun refreshSubscriptionStatus() {
+    val uid = authRepository.currentUser()?.uid ?: return
+    scope.launch(Dispatchers.IO) {
+      _gateState.update { it.copy(isBusy = true) }
+      subscriptionRepository.syncServerTime(uid)
+      val deviceUsed = subscriptionRepository.hasDeviceUsedTrial(localDeviceId).getOrElse { true }
+      val freshPackages = subscriptionRepository.fetchPackagesFromServer()
+      val freshProfile = subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
+      val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid).getOrNull()
+
+      if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
+        runCatching {
+          subscriptionRepository.syncApprovedPaymentToUserProfile(
+            uid,
+            freshReq,
+            freshPackages ?: _gateState.value.packages,
+          )
+        }
+      }
+
+      _gateState.update { cur ->
+        cur.copy(
+          isBusy = false,
+          userProfile = freshProfile ?: cur.userProfile,
+          latestPaymentRequest = freshReq ?: cur.latestPaymentRequest,
+          packages = freshPackages ?: cur.packages,
+          trialAvailableForDevice = !deviceUsed,
+          serverTimeSynced = (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) > 0L,
+          snackbarMessage = "Status refreshed.",
+        )
+      }
+      recomputePlanWindow()
+    }
+  }
+
+  fun refreshPackagesSilent() {
+    authRepository.currentUser()?.uid ?: return
+    scope.launch(Dispatchers.IO) {
+      val freshPackages =
+        runCatching {
+          withTimeoutOrNull(6500L) {
+            subscriptionRepository.fetchPackagesFromServer()
+          }
+        }.getOrNull()
+      if (freshPackages != null) {
+        _gateState.update { cur -> cur.copy(packages = freshPackages) }
+        recomputePlanWindow()
+      }
+    }
+  }
+
+  fun beginTelegramTrialFlow(onLaunchTelegram: () -> Unit) {
+    val uid = authRepository.currentUser()?.uid ?: return
+    scope.launch {
+      _gateState.update { it.copy(isBusy = true) }
+      val profileUsed = _gateState.value.userProfile?.hasUsedTrial == true
+      val deviceUsed = subscriptionRepository.hasDeviceUsedTrial(localDeviceId).getOrElse { true }
+      if (profileUsed || deviceUsed) {
+        _gateState.update {
+          it.copy(
+            isBusy = false,
+            trialAvailableForDevice = false,
+            snackbarMessage = "Free trial already used on this device",
+          )
+        }
+        return@launch
+      }
+      _gateState.update {
+        it.copy(
+          isBusy = false,
+          awaitingTelegramTrial = true,
+          leftAppElapsedMs = SystemClock.elapsedRealtime(),
+        )
+      }
+      onLaunchTelegram()
+    }
+  }
+
+  fun onAppResumed() {
+    val cur = _gateState.value
+    if (cur.awaitingTelegramTrial) {
+      val awayMs = SystemClock.elapsedRealtime() - cur.leftAppElapsedMs
+      _gateState.update { it.copy(awaitingTelegramTrial = false) }
+      if (awayMs < AppConfig.TELEGRAM_MIN_AWAY_MS) {
+        _gateState.update {
+          it.copy(snackbarMessage = "Please visit and join the Telegram group first, then return.")
+        }
+        return
+      }
+      scope.launch {
+        _gateState.update { it.copy(isBusy = true) }
+        val res = subscriptionRepository.activateFreeTrial(localDeviceId)
+        _gateState.update { state ->
+          state.copy(
+            isBusy = false,
+            trialAvailableForDevice = if (res.isSuccess) false else state.trialAvailableForDevice,
+            snackbarMessage =
+              res.fold(
+                onSuccess = { "5-hour Free Trial activated!" },
+                onFailure = { it.localizedMessage ?: "Unable to activate free trial." },
+              ),
+          )
+        }
+      }
+    } else {
+      val uid = authRepository.currentUser()?.uid ?: return
+      scope.launch(Dispatchers.IO) {
+        subscriptionRepository.syncServerTime(uid)
+        val deviceUsed = subscriptionRepository.hasDeviceUsedTrial(localDeviceId).getOrElse { true }
+        val freshPackages = subscriptionRepository.fetchPackagesFromServer()
+        val freshProfile = subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
+        val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid).getOrNull()
+        if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
+          runCatching {
+            subscriptionRepository.syncApprovedPaymentToUserProfile(
+              uid,
+              freshReq,
+              freshPackages ?: _gateState.value.packages,
+            )
+          }
+        }
+        _gateState.update { state ->
+          state.copy(
+            userProfile = freshProfile ?: state.userProfile,
+            latestPaymentRequest = freshReq ?: state.latestPaymentRequest,
+            packages = freshPackages ?: state.packages,
+            trialAvailableForDevice = !deviceUsed,
+            serverTimeSynced = (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) > 0L,
+          )
+        }
+        recomputePlanWindow()
+      }
+    }
+  }
+
+  fun submitPayment(
+    packageType: String,
+    method: PaymentMethod,
+    senderNumber: String,
+    trxId: String,
+    onSuccessCloseSheet: () -> Unit,
+  ) {
+    val authUser = authRepository.currentUser() ?: return
+    val livePkg = _gateState.value.packages.forType(packageType)
+    scope.launch {
+      _gateState.update { it.copy(isBusy = true) }
+      val res =
+        subscriptionRepository.submitPaymentRequest(
+          userEmail = authUser.email.orEmpty(),
+          packageType = packageType,
+          paymentMethod = method,
+          senderNumber = senderNumber,
+          trxId = trxId,
+          livePackage = livePkg,
+        )
+      _gateState.update { state ->
+        state.copy(
+          isBusy = false,
+          snackbarMessage =
+            res.fold(
+              onSuccess = {
+                onSuccessCloseSheet()
+                "Payment submitted! Waiting for admin approval."
+              },
+              onFailure = { it.localizedMessage ?: "Failed to submit payment." },
+            ),
+        )
+      }
+    }
+  }
+
+  fun redeemCode(code: String, boxPackageType: String, onSuccessClear: () -> Unit) {
+    val liveDays = _gateState.value.packages.forType(boxPackageType).durationDays
+    scope.launch {
+      _gateState.update { it.copy(isBusy = true) }
+      val res = subscriptionRepository.redeemActivationCode(code, boxPackageType, liveDays)
+      _gateState.update { state ->
+        state.copy(
+          isBusy = false,
+          snackbarMessage =
+            res.fold(
+              onSuccess = { activatedDays ->
+                onSuccessClear()
+                "$activatedDays Days plan activated successfully!"
+              },
+              onFailure = { it.localizedMessage ?: "Activation code failed." },
+            ),
+        )
+      }
+    }
+  }
+
+  fun consumeSnackbar() {
+    _gateState.update { it.copy(snackbarMessage = null) }
+  }
+
+  fun clearExpiredNotice() {
+    _gateState.update { it.copy(expiredNoticePending = false) }
+  }
+
+  fun clearForceLogoutReason() {
+    _gateState.update { it.copy(forceLogoutReason = null) }
+  }
+
+  fun signOutUser(stopAutomationFirst: () -> Unit) {
+    stopAutomationFirst()
+    stopServiceMonitoring()
+    scope.launch {
+      authRepository.signOut()
+    }
+  }
+
+  companion object {
+    fun formatRemainingCompact(ms: Long, planType: PlanType): String {
+      val totalSec = (ms / 1000L).coerceAtLeast(0L)
+      val days = totalSec / 86_400L
+      val hours = (totalSec % 86_400L) / 3_600L
+      val mins = (totalSec % 3_600L) / 60L
+      val secs = totalSec % 60L
+      val timeStr =
+        when {
+          days > 0L -> "${days}d ${hours}h left"
+          hours > 0L -> "${hours}h ${mins}m left"
+          mins > 0L -> "${mins}m left"
+          else -> "${secs}s left"
+        }
+      return "${planType.displayLabel}: $timeStr"
+    }
+  }
+}

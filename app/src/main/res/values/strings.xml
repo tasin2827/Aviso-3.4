@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Aviso Pro</string>
+    <string name="notification_channel_name">Automation Engine</string>
+    <string name="notification_channel_desc">Persistent background status for Aviso Pro WebView automation</string>
+    <string name="action_stop_engine">Stop Engine</string>
+    <string name="google_web_client_id" translatable="false">492602571882-1jh7m4gqt96njbrhd51rr6f0sejoaj0b.apps.googleusercontent.com</string>
+</resources>

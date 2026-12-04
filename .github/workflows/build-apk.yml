@@ -1,0 +1,101 @@
+name: Build Android APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build AvisoPulse APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Android SDK Licenses
+        run: |
+          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Prepare Debug Keystore
+        run: |
+          if [ -f "debug.keystore.base64" ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f "debug.keystore" ]; then
+            keytool -genkey -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run Unit Tests
+        run: gradle :app:testDebugUnitTest --tests "com.example.ProxyAndParserUnitTest" --tests "com.example.ExampleUnitTest"
+
+      - name: Build, Align & Sign Universal Debug APK (V1 + V2 + V3)
+        run: |
+          gradle :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk AvisoPulse-debug.apk
+          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            ("$BUILD_TOOLS_DIR/zipalign" -f -P 16 4 AvisoPulse-debug.apk AvisoPulse-aligned.apk || "$BUILD_TOOLS_DIR/zipalign" -f -p 4 AvisoPulse-debug.apk AvisoPulse-aligned.apk)
+            mv AvisoPulse-aligned.apk AvisoPulse-debug.apk
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks debug.keystore \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              AvisoPulse-debug.apk
+            "$BUILD_TOOLS_DIR/apksigner" verify --min-sdk-version 21 AvisoPulse-debug.apk
+          else
+            echo "Warning: Android build-tools zipalign/apksigner not found; keeping Gradle-signed APK"
+          fi
+
+      - name: Upload Direct APK to GitHub Releases (No ZIP Needed)
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release upload latest-apk AvisoPulse-debug.apk --clobber
+          else
+            gh release create latest-apk AvisoPulse-debug.apk \
+              --target "${{ github.sha }}" \
+              --title "AvisoPulse Latest APK" \
+              --notes "Direct APK download (no ZIP extraction required)."
+          fi
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AvisoPulse-debug-apk
+          path: AvisoPulse-debug.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write APK Download Summary
+        run: |
+          echo "### AvisoPulse APK Build Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Direct APK (No ZIP):** Check your repository **Releases** page (\`latest-apk\`) to download \`AvisoPulse-debug.apk\` directly." >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Artifact ZIP:** Download \`AvisoPulse-debug-apk\` from Artifacts (use ZArchiver/7-Zip if Android Files app fails to unzip GitHub ZIP64 archives)." >> "$GITHUB_STEP_SUMMARY"

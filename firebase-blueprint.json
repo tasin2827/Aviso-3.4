@@ -1,0 +1,124 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User authentication session lock and active subscription metadata",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "activeDeviceId": { "type": "string" },
+        "planType": { "type": "string", "enum": ["none", "trial", "15d", "30d"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "hasUsedTrial": { "type": "boolean" },
+        "activatedCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "activeDeviceId", "planType", "hasUsedTrial", "createdAt"]
+    },
+    "ServerTimePing": {
+      "title": "ServerTimePing",
+      "description": "Server timestamp ping document for anti-cheat time synchronization",
+      "type": "object",
+      "properties": {
+        "serverPing": { "type": "string", "format": "date-time" }
+      },
+      "required": ["serverPing"]
+    },
+    "TrialDevice": {
+      "title": "TrialDevice",
+      "description": "Tracks device IDs that have already redeemed the one-time 5-hour trial",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "usedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "usedAt"]
+    },
+    "PaymentRequest": {
+      "title": "PaymentRequest",
+      "description": "Manual Nagad/bKash subscription payment request submitted by a user",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "packageType": { "type": "string", "enum": ["15d", "30d"] },
+        "amount": { "type": "integer" },
+        "durationDays": { "type": "integer" },
+        "paymentMethod": { "type": "string", "enum": ["Nagad", "bKash"] },
+        "senderNumber": { "type": "string" },
+        "trxId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "rejectReason": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "userEmail", "packageType", "amount", "paymentMethod", "senderNumber", "trxId", "status", "createdAt"]
+    },
+    "UsedTrxId": {
+      "title": "UsedTrxId",
+      "description": "Unique index preventing duplicate submission of the same Transaction ID",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "ActivationCode": {
+      "title": "ActivationCode",
+      "description": "Admin-managed secret voucher/master code for instant package activation",
+      "type": "object",
+      "properties": {
+        "targetPackage": { "type": "string", "enum": ["any", "15d", "30d"] },
+        "active": { "type": "boolean" },
+        "maxUses": { "type": "integer" },
+        "usedCount": { "type": "integer" }
+      },
+      "required": ["targetPackage", "active", "maxUses", "usedCount"]
+    },
+    "SubscriptionPackage": {
+      "title": "SubscriptionPackage",
+      "description": "Admin-managed subscription plan pricing and validity configuration",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "price": { "type": "integer" },
+        "durationDays": { "type": "integer" },
+        "enabled": { "type": "boolean" }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user session lock and subscription status"
+    },
+    "/users/{userId}/meta/time": {
+      "schema": { "$ref": "#/entities/ServerTimePing" },
+      "description": "Server timestamp ping document for true server clock offset"
+    },
+    "/trial_devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/TrialDevice" },
+      "description": "Device-level anti-abuse registry for 5-hour free trials"
+    },
+    "/payment_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/PaymentRequest" },
+      "description": "User payment verification requests for Admin approval"
+    },
+    "/used_trx_ids/{trxId}": {
+      "schema": { "$ref": "#/entities/UsedTrxId" },
+      "description": "Deduplication lock for submitted payment transaction IDs"
+    },
+    "/activation_codes/{code}": {
+      "schema": { "$ref": "#/entities/ActivationCode" },
+      "description": "Secret activation codes (single-get only; listing forbidden)"
+    },
+    "/packages/{packageId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Live subscription packages (15d/basic, 30d/pro) managed by Admin"
+    },
+    "/app_config/{docId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Optional app_config/packages document for live package prices and validity days"
+    }
+  }
+}
