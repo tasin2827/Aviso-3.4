@@ -232,7 +232,15 @@ object AvisoJsScripts {
           return out;
         }
 
-        var timerRegex = /(?:^|[^\d])(\d+)\s*(?:сек(?![а-яёa-z0-9])|sec(?![а-яёa-z0-9]))/i;
+        function parseTaskTimerSec(txt) {
+          if (!txt) return -1;
+          var minMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
+          var secMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
+          var total = 0;
+          if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
+          if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
+          return total > 0 ? total : -1;
+        }
         var rawWatchRows = [];
         var rawLikeRows = [];
         var allContainers = document.querySelectorAll('tr, div');
@@ -262,8 +270,8 @@ object AvisoJsScripts {
           if (rLower.indexOf('подписаться на канал') >= 0 || rLower.indexOf('subscribe to') >= 0 || rLower.indexOf('статические ссылки') >= 0 || rLower.indexOf('static links') >= 0) continue;
 
           var isWatchSub = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0;
-          var hasTimer = timerRegex.test(rText);
-          if (isWatchSub && hasTimer && rLower.indexOf('поставить лайк') < 0 && rLower.indexOf('put like') < 0 && rLower.indexOf('like it') < 0) {
+          var parsedRowSec = parseTaskTimerSec(rText);
+          if (isWatchSub && parsedRowSec > 0 && rLower.indexOf('поставить лайк') < 0 && rLower.indexOf('put like') < 0 && rLower.indexOf('like it') < 0) {
             rawWatchRows.push(row);
             continue;
           }
@@ -280,10 +288,7 @@ object AvisoJsScripts {
         var firstTaskTimerSec = -1;
         if (candidateRows.length > 0) {
           var firstText = (candidateRows[0].innerText || '');
-          var matchSec = firstText.match(timerRegex);
-          if (matchSec && matchSec[1]) {
-            firstTaskTimerSec = parseInt(matchSec[1], 10);
-          }
+          firstTaskTimerSec = parseTaskTimerSec(firstText);
         }
 
         return JSON.stringify({
@@ -546,11 +551,12 @@ object AvisoJsScripts {
         }
         var rowId = '$safeId';
         var target = null;
-        if (rowId) {
-          var rowEl = document.getElementById(rowId);
-          if (rowEl) target = findConfirmInRoot(rowEl);
+        var rowEl = rowId ? document.getElementById(rowId) : null;
+        if (rowEl) {
+          target = findConfirmInRoot(rowEl);
+        } else {
+          target = findConfirmInRoot(document);
         }
-        if (!target) target = findConfirmInRoot(document);
         if (target) {
           target.scrollIntoView({ behavior: 'instant', block: 'center' });
           window.__avisoPendingYtConfirm = target;
@@ -661,8 +667,9 @@ object AvisoJsScripts {
           var hasTimerLeft = rText.indexOf('осталось') >= 0 || rText.indexOf('left:') >= 0 || rText.indexOf('подождите') >= 0 || rText.indexOf('please wait') >= 0 || rText.indexOf('задание не завершено') >= 0;
           var hasRefuse = rText.indexOf('отказаться') >= 0 || rText.indexOf('refuse') >= 0;
           if (hasTimerLeft || (hasRefuse && (rText.indexOf('просмотр') >= 0 || rText.indexOf('видео') >= 0))) {
-            var matchSec = rText.match(/(\d+)\s*(?:сек|sec)/i);
-            var leftSec = matchSec ? parseInt(matchSec[1], 10) : -1;
+            var mMin = rText.match(/(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)/i);
+            var mSec = rText.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)/i);
+            var leftSec = (mMin || mSec) ? ((mMin ? parseInt(mMin[1], 10) * 60 : 0) + (mSec ? parseInt(mSec[1], 10) : 0)) : -1;
             return JSON.stringify({
               inProgress: true,
               hasConfirm: false,
@@ -849,6 +856,50 @@ object AvisoJsScripts {
     """.trimIndent()
   }
 
+  val EXTRACT_INTERSTITIAL_TIMER_SEC =
+    """
+    (function() {
+      function extractFromDoc(doc, depth) {
+        if (!doc || depth > 3) return -1;
+        try {
+          var href = ((doc.location && doc.location.href) ? doc.location.href : (window.location.href || '')).toLowerCase();
+          var bodyTxt = (doc.body ? (doc.body.innerText || '') : '').replace(/\s+/g, ' ').trim();
+          var lower = bodyTxt.toLowerCase();
+          var isInterstitial = href.indexOf('youtube.com/watch') < 0 && href.indexOf('youtu.be/') < 0;
+          var hasPhrase = lower.indexOf('to count your view') >= 0 ||
+                          lower.indexOf('at least') >= 0 ||
+                          lower.indexOf('не менее') >= 0 ||
+                          lower.indexOf('start watching') >= 0 ||
+                          lower.indexOf('начать просмотр') >= 0 ||
+                          lower.indexOf('посмотрите ролик') >= 0 ||
+                          lower.indexOf('посмотрите видео') >= 0;
+          if (isInterstitial || hasPhrase) {
+            var snippetMatch = lower.match(/(?:at least|не менее|for|просмотр[а-я]*|осталось|left:?)\s*(\d+\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?|сек(?:унд[аы]?)?|sec(?:ond)?s?)(?:\s*\d+\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?))?)/i);
+            var targetTxt = snippetMatch ? snippetMatch[1] : (isInterstitial ? lower : '');
+            if (targetTxt) {
+              var minMatch = targetTxt.match(/(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)/i);
+              var secMatch = targetTxt.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)/i);
+              var total = 0;
+              if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
+              if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
+              if (total > 0 && total <= 3600) return total;
+            }
+          }
+          var frames = doc.querySelectorAll('iframe, frame');
+          for (var f = 0; f < frames.length; f++) {
+            try {
+              var fDoc = frames[f].contentDocument || (frames[f].contentWindow && frames[f].contentWindow.document);
+              var nested = extractFromDoc(fDoc, depth + 1);
+              if (nested > 0) return nested;
+            } catch (_) {}
+          }
+        } catch (_) {}
+        return -1;
+      }
+      return extractFromDoc(document, 0);
+    })();
+    """.trimIndent()
+
   /**
    * Locates the first uncompleted Watch Video task row (`просмотр видеоролика` / `watch the video` + timer)
    * using row geometry (28px-220px, no guessed class names) and clicks the top-line blue link ABOVE the gray subtitle.
@@ -915,7 +966,15 @@ object AvisoJsScripts {
           return out;
         }
 
-        var timerRegex = /(?:^|[^\d])(\d+)\s*(?:сек(?![а-яёa-z0-9])|sec(?![а-яёa-z0-9]))/i;
+        function parseTaskTimerSec(txt) {
+          if (!txt) return -1;
+          var minMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
+          var secMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
+          var total = 0;
+          if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
+          if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
+          return total > 0 ? total : -1;
+        }
         var rawWatchRows = [];
         var allContainers = document.querySelectorAll('tr, div');
         for (var r = 0; r < allContainers.length; r++) {
@@ -949,7 +1008,7 @@ object AvisoJsScripts {
             rLower.indexOf('like it') >= 0
           ) continue;
           if (rLower.indexOf('просмотр видеоролика') < 0 && rLower.indexOf('watch the video') < 0) continue;
-          if (!timerRegex.test(rText)) continue;
+          if (parseTaskTimerSec(rText) <= 0) continue;
           rawWatchRows.push(row);
         }
 
@@ -957,8 +1016,8 @@ object AvisoJsScripts {
         for (var w = 0; w < watchRows.length; w++) {
           var wRow = watchRows[w];
           var wText = (wRow.innerText || '');
-          var matchSec = wText.match(timerRegex);
-          if (!matchSec) continue;
+          var parsedTimerSec = parseTaskTimerSec(wText);
+          if (parsedTimerSec <= 0) continue;
 
           // Locate gray subtitle inside row so we strictly prefer the top-line blue link ABOVE it
           var subtitleTop = 999999;
@@ -1030,7 +1089,7 @@ object AvisoJsScripts {
               text: (best.innerText || best.textContent || '').trim().slice(0, 60),
               href: best.getAttribute('href') || '',
               rowId: wRow.id || '',
-              timerSec: parseInt(matchSec[1], 10)
+              timerSec: parsedTimerSec
             });
           }
         }

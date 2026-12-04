@@ -4,11 +4,18 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -33,6 +40,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
@@ -40,6 +48,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,7 +70,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -95,7 +108,10 @@ import com.example.ui.theme.CyberTextPrimary
 import com.example.ui.theme.CyberTextSecondary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.cyberOutlinedTextFieldColors
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,6 +124,8 @@ fun SubscriptionScreen(
     method: PaymentMethod,
     senderNumber: String,
     trxId: String,
+    senderBinanceId: String,
+    screenshotBase64: String,
     onSuccessCloseSheet: () -> Unit,
   ) -> Unit,
   onRedeemCode: (code: String, boxPackageType: String, onSuccessClear: () -> Unit) -> Unit,
@@ -263,6 +281,49 @@ fun SubscriptionScreen(
             }
           }
 
+          val payRefText =
+            if (latestReq?.paymentMethod.equals("Binance", ignoreCase = true)) {
+              "Binance ID: ${latestReq?.senderBinanceId.orEmpty()}"
+            } else {
+              "TrxID: ${latestReq?.trxId.orEmpty()}"
+            }
+
+          // Firestore Package Sync Error Banner (surfaces PERMISSION_DENIED or read failure visibly)
+          val pkgSyncErr = state.packages.syncError
+          AnimatedVisibility(visible = !pkgSyncErr.isNullOrBlank()) {
+            CyberGlassCard(borderColor = CyberRose) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Package Sync Issue",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = CyberRose,
+                  )
+                  Text(
+                    text = pkgSyncErr.orEmpty(),
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 11.sp,
+                    color = CyberTextSecondary,
+                  )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                ShimmerSmallButton(
+                  onClick = onRefreshStatus,
+                  enabled = !state.isBusy,
+                  borderTint = CyberRose.copy(alpha = 0.7f),
+                  minHeight = 40.dp,
+                ) {
+                  Text("Retry", color = CyberTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+              }
+            }
+          }
+
           // Approved Payment Request Status Banner
           AnimatedVisibility(visible = latestStatus == PaymentStatus.APPROVED) {
             CyberGlassCard(borderColor = CyberEmerald) {
@@ -291,7 +352,7 @@ fun SubscriptionScreen(
                     )
                     Text(
                       text =
-                        "${latestReq?.packageType?.uppercase()} Activated • TrxID: ${latestReq?.trxId}",
+                        "${latestReq?.packageType?.uppercase()} Activated • $payRefText",
                       fontFamily = JetBrainsMonoFontFamily,
                       fontSize = 11.sp,
                       color = CyberTextSecondary,
@@ -340,7 +401,7 @@ fun SubscriptionScreen(
                     )
                     Text(
                       text =
-                        "${latestReq?.packageType?.uppercase()} • ${latestReq?.paymentMethod} • TrxID: ${latestReq?.trxId}",
+                        "${latestReq?.packageType?.uppercase()} • ${latestReq?.paymentMethod} • $payRefText",
                       fontFamily = JetBrainsMonoFontFamily,
                       fontSize = 11.sp,
                       color = CyberTextSecondary,
@@ -374,7 +435,7 @@ fun SubscriptionScreen(
                 )
                 Column {
                   Text(
-                    text = "Last Payment Rejected (${latestReq?.trxId.orEmpty()})",
+                    text = "Last Payment Rejected ($payRefText)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = CyberRose,
@@ -493,11 +554,10 @@ fun SubscriptionScreen(
           PackageCard(
             packageType = "15d",
             title = basicPkg.name,
-            priceLabel = "${basicPkg.price} TK",
+            bdtPriceLabel = basicPkg.formattedBdt(),
+            usdPriceLabel = basicPkg.formattedUsdWithCents(),
             durationLabel =
-              basicPkg.durationLabel.ifBlank {
-                if (basicPkg.durationDays == 30) "30 Days (1 Month)" else "${basicPkg.durationDays} Days"
-              },
+              basicPkg.durationLabel.ifBlank { "${basicPkg.durationDays} Days" },
             description = basicPkg.description,
             enabled = basicPkg.enabled,
             highlightColor = CyberAccent,
@@ -512,11 +572,10 @@ fun SubscriptionScreen(
           PackageCard(
             packageType = "30d",
             title = proPkg.name,
-            priceLabel = "${proPkg.price} TK",
+            bdtPriceLabel = proPkg.formattedBdt(),
+            usdPriceLabel = proPkg.formattedUsdWithCents(),
             durationLabel =
-              proPkg.durationLabel.ifBlank {
-                if (proPkg.durationDays == 30) "30 Days (1 Month)" else "${proPkg.durationDays} Days"
-              },
+              proPkg.durationLabel.ifBlank { "${proPkg.durationDays} Days" },
             description = proPkg.description,
             enabled = proPkg.enabled,
             highlightColor = CyberEmerald,
@@ -526,6 +585,16 @@ fun SubscriptionScreen(
             onBuyNow = { selectedBuyPackage = "30d" },
             onActivateCode = { code, clear -> onRedeemCode(code, "30d", clear) },
           )
+
+          if (state.packages.syncDebugInfo.isNotBlank()) {
+            Text(
+              text = "Live Sync (${state.packages.syncDebugInfo})",
+              fontFamily = JetBrainsMonoFontFamily,
+              fontSize = 10.sp,
+              color = CyberTextMuted,
+              modifier = Modifier.padding(horizontal = 4.dp),
+            )
+          }
 
           Spacer(modifier = Modifier.height(12.dp))
         }
@@ -538,6 +607,7 @@ fun SubscriptionScreen(
     val livePkg = state.packages.forType(pkgToBuy)
     val nagadNumber = state.packages.nagadNumber.ifBlank { AppConfig.NAGAD_PERSONAL_NUMBER }
     val bkashNumber = state.packages.bkashNumber.ifBlank { AppConfig.BKASH_PERSONAL_NUMBER }
+    val binancePayId = state.packages.binancePayId.ifBlank { AppConfig.BINANCE_PAY_ID }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
       onDismissRequest = { selectedBuyPackage = null },
@@ -549,14 +619,18 @@ fun SubscriptionScreen(
         packageConfig = livePkg,
         nagadNumber = nagadNumber,
         bkashNumber = bkashNumber,
+        binancePayId = binancePayId,
         isBusy = state.isBusy,
         onCopyNumber = { label, number ->
           val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
           cm.setPrimaryClip(ClipData.newPlainText(label, number))
-          scope.launch { snackbarHostState.showSnackbar("$label number copied: $number") }
+          scope.launch { snackbarHostState.showSnackbar("$label copied: $number") }
         },
-        onSubmit = { method, sender, trxId ->
-          onSubmitPayment(pkgToBuy, method, sender, trxId) {
+        onValidationMessage = { msg ->
+          scope.launch { snackbarHostState.showSnackbar(msg) }
+        },
+        onSubmit = { method, sender, trxId, binanceId, screenshotBase64 ->
+          onSubmitPayment(pkgToBuy, method, sender, trxId, binanceId, screenshotBase64) {
             selectedBuyPackage = null
           }
         },
@@ -570,7 +644,8 @@ fun SubscriptionScreen(
 private fun PackageCard(
   packageType: String,
   title: String,
-  priceLabel: String,
+  bdtPriceLabel: String,
+  usdPriceLabel: String,
   durationLabel: String,
   description: String,
   enabled: Boolean,
@@ -618,14 +693,25 @@ private fun PackageCard(
         color = highlightColor.copy(alpha = 0.16f),
         border = BorderStroke(1.dp, highlightColor.copy(alpha = 0.55f)),
       ) {
-        Text(
-          text = priceLabel,
-          fontFamily = JetBrainsMonoFontFamily,
-          fontWeight = FontWeight.Bold,
-          fontSize = 15.sp,
-          color = highlightColor,
+        Column(
+          horizontalAlignment = Alignment.End,
           modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-        )
+        ) {
+          Text(
+            text = bdtPriceLabel,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 15.sp,
+            color = highlightColor,
+          )
+          Text(
+            text = usdPriceLabel,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontWeight = FontWeight.Medium,
+            fontSize = 11.sp,
+            color = CyberTextPrimary,
+          )
+        }
       }
     }
 
@@ -729,17 +815,56 @@ private fun PaymentSheetContent(
   packageConfig: SubscriptionPackageConfig,
   nagadNumber: String,
   bkashNumber: String,
+  binancePayId: String,
   isBusy: Boolean,
   onCopyNumber: (label: String, number: String) -> Unit,
-  onSubmit: (method: PaymentMethod, senderNumber: String, trxId: String) -> Unit,
+  onValidationMessage: (String) -> Unit,
+  onSubmit: (
+    method: PaymentMethod,
+    senderNumber: String,
+    trxId: String,
+    senderBinanceId: String,
+    screenshotBase64: String,
+  ) -> Unit,
   onCancel: () -> Unit,
 ) {
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+
   var selectedMethod by remember { mutableStateOf(PaymentMethod.NAGAD) }
   var senderNumber by remember { mutableStateOf("") }
   var trxId by remember { mutableStateOf("") }
+  var senderBinanceId by remember { mutableStateOf("") }
+  var screenshotBase64 by remember { mutableStateOf("") }
+  var screenshotPreview by remember { mutableStateOf<ImageBitmap?>(null) }
+  var screenshotSizeKb by remember { mutableStateOf(0) }
+  var isCompressingImage by remember { mutableStateOf(false) }
+  var localFormError by remember { mutableStateOf<String?>(null) }
+
+  val photoPickerLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+      if (uri == null) return@rememberLauncherForActivityResult
+      localFormError = null
+      isCompressingImage = true
+      scope.launch {
+        val result =
+          withContext(Dispatchers.IO) {
+            compressScreenshotToBase64(context, uri)
+          }
+        isCompressingImage = false
+        if (result == null) {
+          localFormError = "Unable to read or compress image. Please pick another screenshot."
+          onValidationMessage(localFormError!!)
+        } else {
+          screenshotBase64 = result.base64
+          screenshotPreview = result.preview
+          screenshotSizeKb = result.sizeKb
+        }
+      }
+    }
 
   val pkgTitle =
-    "${packageConfig.name} — ${packageConfig.price} TK / ${packageConfig.durationLabel.ifBlank { "${packageConfig.durationDays} Days" }}"
+    "${packageConfig.name} — ${packageConfig.formattedCombinedPrice()} / ${packageConfig.durationLabel.ifBlank { "${packageConfig.durationDays} Days" }}"
 
   Column(
     modifier =
@@ -762,34 +887,6 @@ private fun PaymentSheetContent(
       color = CyberCyan,
     )
 
-    // Personal Payment Numbers with Copy
-    PaymentNumberRow(
-      label = "Nagad (Personal)",
-      number = nagadNumber,
-      accent = CyberAmber,
-      onCopy = { onCopyNumber("Nagad", nagadNumber) },
-    )
-    PaymentNumberRow(
-      label = "bKash (Personal)",
-      number = bkashNumber,
-      accent = CyberRose,
-      onCopy = { onCopyNumber("bKash", bkashNumber) },
-    )
-
-    Surface(
-      shape = RoundedCornerShape(12.dp),
-      color = CyberAmber.copy(alpha = 0.14f),
-      border = BorderStroke(1.dp, CyberAmber.copy(alpha = 0.5f)),
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Text(
-        text = "Send Money করুন (Cash Out নয়)",
-        fontWeight = FontWeight.Bold,
-        color = CyberAmber,
-        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-      )
-    }
-
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -798,41 +895,231 @@ private fun PaymentSheetContent(
         val selected = selectedMethod == method
         ShimmerChipButton(
           selected = selected,
-          onClick = { selectedMethod = method },
+          onClick = {
+            selectedMethod = method
+            localFormError = null
+          },
           minHeight = 48.dp,
           modifier = Modifier.weight(1f).height(48.dp).testTag("pay_method_${method.name.lowercase()}"),
         ) {
           Text(
             text = method.label,
             fontWeight = FontWeight.Bold,
+            fontSize = 13.sp,
             color = if (selected) CyberTextPrimary else CyberTextSecondary,
           )
         }
       }
     }
 
-    OutlinedTextField(
-      value = senderNumber,
-      onValueChange = { input ->
-        senderNumber = input.filter { it.isDigit() }.take(11)
-      },
-      label = { Text("Your Payment Number (01XXXXXXXXX)") },
-      singleLine = true,
-      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-      colors = cyberOutlinedTextFieldColors(),
-      shape = RoundedCornerShape(14.dp),
-      modifier = Modifier.fillMaxWidth().testTag("payment_sender_input"),
-    )
+    if (selectedMethod == PaymentMethod.BINANCE) {
+      PaymentNumberRow(
+        label = "Binance Pay ID",
+        number = binancePayId,
+        accent = CyberAmber,
+        copyButtonLabel = "Copy ID",
+        onCopy = { onCopyNumber("Binance Pay ID", binancePayId) },
+      )
 
-    OutlinedTextField(
-      value = trxId,
-      onValueChange = { trxId = it },
-      label = { Text("Transaction ID (TrxID)") },
-      singleLine = true,
-      colors = cyberOutlinedTextFieldColors(),
-      shape = RoundedCornerShape(14.dp),
-      modifier = Modifier.fillMaxWidth().testTag("payment_trx_input"),
-    )
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CyberCyan.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = "Pay: ${packageConfig.formattedUsdWithCents()} / ${packageConfig.formattedBdt()}",
+          fontFamily = JetBrainsMonoFontFamily,
+          fontWeight = FontWeight.Bold,
+          color = CyberCyan,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+      }
+
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CyberAmber.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, CyberAmber.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = "Binance Pay (Internal Transfer) দিয়ে $binancePayId আইডিতে পেমেন্ট করে আপনার Binance ID এবং পেমেন্টের Screenshot জমা দিন।",
+          fontWeight = FontWeight.SemiBold,
+          fontSize = 13.sp,
+          color = CyberAmber,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+      }
+
+      OutlinedTextField(
+        value = senderBinanceId,
+        onValueChange = {
+          senderBinanceId = it
+          localFormError = null
+        },
+        label = { Text("Your Binance ID") },
+        placeholder = { Text("e.g. 123456789") },
+        singleLine = true,
+        colors = cyberOutlinedTextFieldColors(focusedBorderColor = CyberAmber),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().testTag("payment_binance_id_input"),
+      )
+
+      ShimmerSmallButton(
+        onClick = {
+          photoPickerLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+          )
+        },
+        enabled = !isBusy && !isCompressingImage,
+        borderTint = CyberAmber.copy(alpha = 0.75f),
+        shape = RoundedCornerShape(14.dp),
+        minHeight = 50.dp,
+        modifier = Modifier.fillMaxWidth().height(50.dp).testTag("pick_binance_screenshot_button"),
+      ) {
+        if (isCompressingImage) {
+          CircularProgressIndicator(
+            modifier = Modifier.size(18.dp),
+            color = CyberAmber,
+            strokeWidth = 2.dp,
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text("Compressing Screenshot...", color = CyberTextPrimary, fontWeight = FontWeight.Bold)
+        } else {
+          Icon(
+            imageVector = Icons.Filled.Image,
+            contentDescription = "Select Payment Screenshot",
+            tint = CyberAmber,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text =
+              if (screenshotPreview == null) {
+                "Select Payment Screenshot"
+              } else {
+                "Change Payment Screenshot"
+              },
+            color = CyberTextPrimary,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+      }
+
+      val preview = screenshotPreview
+      if (preview != null) {
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = CyberFieldBg.copy(alpha = 0.90f),
+          border = BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.55f)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "Screenshot Attached ($screenshotSizeKb KB)",
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 11.sp,
+                color = CyberEmerald,
+                fontWeight = FontWeight.Bold,
+              )
+              ShimmerSmallButton(
+                onClick = {
+                  screenshotBase64 = ""
+                  screenshotPreview = null
+                  screenshotSizeKb = 0
+                },
+                borderTint = CyberRose.copy(alpha = 0.65f),
+                minHeight = 32.dp,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              ) {
+                Text("Remove", fontSize = 11.sp, color = CyberRose, fontWeight = FontWeight.Bold)
+              }
+            }
+            Image(
+              bitmap = preview,
+              contentDescription = "Selected Binance payment screenshot preview",
+              contentScale = ContentScale.Fit,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .height(170.dp)
+                  .clip(RoundedCornerShape(10.dp)),
+            )
+          }
+        }
+      }
+    } else {
+      // Personal Payment Numbers with Copy
+      PaymentNumberRow(
+        label = "Nagad (Personal)",
+        number = nagadNumber,
+        accent = CyberAmber,
+        onCopy = { onCopyNumber("Nagad", nagadNumber) },
+      )
+      PaymentNumberRow(
+        label = "bKash (Personal)",
+        number = bkashNumber,
+        accent = CyberRose,
+        onCopy = { onCopyNumber("bKash", bkashNumber) },
+      )
+
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CyberAmber.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, CyberAmber.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = "Send Money করুন (Cash Out নয়)",
+          fontWeight = FontWeight.Bold,
+          color = CyberAmber,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+      }
+
+      OutlinedTextField(
+        value = senderNumber,
+        onValueChange = { input ->
+          senderNumber = input.filter { it.isDigit() }.take(11)
+          localFormError = null
+        },
+        label = { Text("Your Payment Number (01XXXXXXXXX)") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        colors = cyberOutlinedTextFieldColors(),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().testTag("payment_sender_input"),
+      )
+
+      OutlinedTextField(
+        value = trxId,
+        onValueChange = {
+          trxId = it
+          localFormError = null
+        },
+        label = { Text("Transaction ID (TrxID)") },
+        singleLine = true,
+        colors = cyberOutlinedTextFieldColors(),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().testTag("payment_trx_input"),
+      )
+    }
+
+    if (!localFormError.isNullOrBlank()) {
+      Text(
+        text = localFormError.orEmpty(),
+        color = CyberRose,
+        style = MaterialTheme.typography.bodySmall,
+        fontWeight = FontWeight.SemiBold,
+      )
+    }
 
     Row(
       modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
@@ -849,8 +1136,23 @@ private fun PaymentSheetContent(
         Text("Cancel", color = CyberTextSecondary, fontWeight = FontWeight.SemiBold)
       }
       ShimmerGradientButton(
-        onClick = { onSubmit(selectedMethod, senderNumber, trxId) },
-        enabled = !isBusy,
+        onClick = {
+          if (selectedMethod == PaymentMethod.BINANCE) {
+            val cleanId = senderBinanceId.trim()
+            if (cleanId.length < 2) {
+              localFormError = "Please enter your Binance ID."
+              return@ShimmerGradientButton
+            }
+            if (screenshotBase64.isBlank()) {
+              localFormError = "Please upload your payment screenshot."
+              return@ShimmerGradientButton
+            }
+            onSubmit(PaymentMethod.BINANCE, "", "", cleanId, screenshotBase64)
+          } else {
+            onSubmit(selectedMethod, senderNumber, trxId, "", "")
+          }
+        },
+        enabled = !isBusy && !isCompressingImage,
         shape = RoundedCornerShape(14.dp),
         minHeight = 50.dp,
         modifier = Modifier.weight(1.5f).height(50.dp).testTag("submit_payment_button"),
@@ -861,11 +1163,73 @@ private fun PaymentSheetContent(
   }
 }
 
+private data class CompressedScreenshotResult(
+  val base64: String,
+  val preview: ImageBitmap,
+  val sizeKb: Int,
+)
+
+private fun compressScreenshotToBase64(context: Context, uri: Uri): CompressedScreenshotResult? {
+  return runCatching {
+    val resolver = context.contentResolver
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    resolver.openInputStream(uri)?.use { input ->
+      BitmapFactory.decodeStream(input, null, bounds)
+    } ?: return null
+
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    val maxDim = 800
+    var sampleSize = 1
+    while ((bounds.outWidth / sampleSize) > maxDim * 2 || (bounds.outHeight / sampleSize) > maxDim * 2) {
+      sampleSize *= 2
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply {
+      inSampleSize = sampleSize
+      inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    val decoded =
+      resolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input, null, decodeOpts)
+      } ?: return null
+
+    val w = decoded.width
+    val h = decoded.height
+    val scaled =
+      if (w > maxDim || h > maxDim) {
+        val ratio = minOf(maxDim.toFloat() / w.toFloat(), maxDim.toFloat() / h.toFloat())
+        val targetW = (w * ratio).toInt().coerceAtLeast(1)
+        val targetH = (h * ratio).toInt().coerceAtLeast(1)
+        Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+          if (it !== decoded) decoded.recycle()
+        }
+      } else {
+        decoded
+      }
+
+    var jpegBytes = ByteArray(0)
+    for (quality in listOf(70, 62, 52, 42, 32)) {
+      val baos = ByteArrayOutputStream()
+      scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+      jpegBytes = baos.toByteArray()
+      if (jpegBytes.size <= 105_000) break
+    }
+
+    if (jpegBytes.isEmpty()) return null
+    val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+    val preview = scaled.asImageBitmap()
+    val sizeKb = ((jpegBytes.size + 1023) / 1024).coerceAtLeast(1)
+    CompressedScreenshotResult(base64 = base64, preview = preview, sizeKb = sizeKb)
+  }.getOrNull()
+}
+
 @Composable
 private fun PaymentNumberRow(
   label: String,
   number: String,
   accent: Color,
+  copyButtonLabel: String = "Copy",
   onCopy: () -> Unit,
 ) {
   Surface(
@@ -899,12 +1263,12 @@ private fun PaymentNumberRow(
       ) {
         Icon(
           imageVector = Icons.Filled.ContentCopy,
-          contentDescription = "Copy $label number",
+          contentDescription = "Copy $label",
           tint = accent,
           modifier = Modifier.size(15.dp),
         )
         Spacer(modifier = Modifier.width(6.dp))
-        Text("Copy", color = CyberTextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        Text(copyButtonLabel, color = CyberTextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
       }
     }
   }

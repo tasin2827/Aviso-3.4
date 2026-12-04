@@ -10,6 +10,8 @@ object AppConfig {
 
   const val NAGAD_PERSONAL_NUMBER = "01905424467"
   const val BKASH_PERSONAL_NUMBER = "01586121973"
+  const val BINANCE_PAY_ID = "919132377"
+  const val DEFAULT_BDT_PER_USD = 125.0
 
   const val TRIAL_DURATION_MS = 5L * 60L * 60L * 1000L
   const val PLAN_15D_DAYS = 15

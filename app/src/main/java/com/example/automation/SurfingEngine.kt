@@ -405,18 +405,18 @@ class SurfingEngine(
           continue
         }
 
-        // Empty Queue Check -> wait 45 seconds & reload tasks-surf
+        // Empty Queue Check -> wait 5 seconds & reload tasks-surf
         if (tasksCount <= 0) {
           resetFailureTracking()
-          onLog(LogLevel.SURF_WARN, "0 surfing tasks under Просмотр сайтов -> waiting 45s")
-          for (sec in 45 downTo 1) {
+          onLog(LogLevel.SURF_WARN, "0 surfing tasks under Просмотр сайтов -> refreshing in 5s")
+          for (sec in 5 downTo 1) {
             if (shouldStopSurf()) break
-            updateSurfLabel("SURF: Empty queue · Retry in ${sec}s")
+            updateSurfLabel("SURF: Empty queue · Refresh in ${sec}s")
             delay(1000L)
           }
           if (!shouldStopSurf()) {
             webViewManager.loadUrl(2, SurfingJsScripts.TASKS_SURF_URL)
-            delay(3000L)
+            delay(2500L)
           }
           continue
         }

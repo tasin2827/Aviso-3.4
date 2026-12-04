@@ -36,22 +36,28 @@
     },
     "PaymentRequest": {
       "title": "PaymentRequest",
-      "description": "Manual Nagad/bKash subscription payment request submitted by a user",
+      "description": "Manual Nagad/bKash/Binance subscription payment request submitted by a user",
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
         "userEmail": { "type": "string" },
         "packageType": { "type": "string", "enum": ["15d", "30d"] },
         "amount": { "type": "integer" },
+        "amountBdt": { "type": "integer" },
+        "amountUsd": { "type": "number" },
+        "amountCents": { "type": "integer" },
         "durationDays": { "type": "integer" },
-        "paymentMethod": { "type": "string", "enum": ["Nagad", "bKash"] },
+        "paymentMethod": { "type": "string", "enum": ["Nagad", "bKash", "Binance"] },
         "senderNumber": { "type": "string" },
         "trxId": { "type": "string" },
+        "binanceReceiverId": { "type": "string" },
+        "senderBinanceId": { "type": "string" },
+        "screenshotBase64": { "type": "string" },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "rejectReason": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["uid", "userEmail", "packageType", "amount", "paymentMethod", "senderNumber", "trxId", "status", "createdAt"]
+      "required": ["uid", "userEmail", "packageType", "amount", "paymentMethod", "status", "createdAt"]
     },
     "UsedTrxId": {
       "title": "UsedTrxId",
@@ -77,12 +83,15 @@
     },
     "SubscriptionPackage": {
       "title": "SubscriptionPackage",
-      "description": "Admin-managed subscription plan pricing and validity configuration",
+      "description": "Admin-managed subscription plan pricing (BDT & USD/Cents) and validity configuration",
       "type": "object",
       "properties": {
         "name": { "type": "string" },
         "price": { "type": "integer" },
         "durationDays": { "type": "integer" },
+        "usdRate": { "type": "number" },
+        "priceUsd": { "type": "number" },
+        "usdCents": { "type": "integer" },
         "enabled": { "type": "boolean" }
       }
     }
@@ -116,9 +125,17 @@
       "schema": { "$ref": "#/entities/SubscriptionPackage" },
       "description": "Live subscription packages (15d/basic, 30d/pro) managed by Admin"
     },
+    "/plans/{planId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Alternate Admin-managed subscription plans collection"
+    },
     "/app_config/{docId}": {
       "schema": { "$ref": "#/entities/SubscriptionPackage" },
       "description": "Optional app_config/packages document for live package prices and validity days"
+    },
+    "/settings/{docId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Optional settings/packages document for live package prices, USD rate, and payment IDs"
     }
   }
 }

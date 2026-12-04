@@ -54,7 +54,7 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk AvisoPulse-debug.apk
           BUILD_TOOLS_DIR="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
-            ("$BUILD_TOOLS_DIR/zipalign" -f -P 16 4 AvisoPulse-debug.apk AvisoPulse-aligned.apk || "$BUILD_TOOLS_DIR/zipalign" -f -p 4 AvisoPulse-debug.apk AvisoPulse-aligned.apk)
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 AvisoPulse-debug.apk AvisoPulse-aligned.apk
             mv AvisoPulse-aligned.apk AvisoPulse-debug.apk
             "$BUILD_TOOLS_DIR/apksigner" sign \
               --ks debug.keystore \
@@ -69,20 +69,21 @@ jobs:
           else
             echo "Warning: Android build-tools zipalign/apksigner not found; keeping Gradle-signed APK"
           fi
+          zip -9 -X AvisoPulse-debug-android.zip AvisoPulse-debug.apk
 
-      - name: Upload Direct APK to GitHub Releases (No ZIP Needed)
+      - name: Upload Direct APK & Standard ZIP to GitHub Releases
         if: github.event_name != 'pull_request'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view latest-apk >/dev/null 2>&1; then
-            gh release upload latest-apk AvisoPulse-debug.apk --clobber
+            gh release upload latest-apk AvisoPulse-debug.apk AvisoPulse-debug-android.zip --clobber
           else
-            gh release create latest-apk AvisoPulse-debug.apk \
+            gh release create latest-apk AvisoPulse-debug.apk AvisoPulse-debug-android.zip \
               --target "${{ github.sha }}" \
               --title "AvisoPulse Latest APK" \
-              --notes "Direct APK download (no ZIP extraction required)."
+              --notes "Direct APK download (no ZIP extraction required), plus standard non-ZIP64 archive for Android File Manager."
           fi
 
       - name: Upload Debug APK Artifact
@@ -90,12 +91,12 @@ jobs:
         with:
           name: AvisoPulse-debug-apk
           path: AvisoPulse-debug.apk
-          compression-level: 0
           if-no-files-found: error
           retention-days: 30
 
       - name: Write APK Download Summary
         run: |
           echo "### AvisoPulse APK Build Complete" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Direct APK (No ZIP):** Check your repository **Releases** page (\`latest-apk\`) to download \`AvisoPulse-debug.apk\` directly." >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Artifact ZIP:** Download \`AvisoPulse-debug-apk\` from Artifacts (use ZArchiver/7-Zip if Android Files app fails to unzip GitHub ZIP64 archives)." >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Direct APK (No Extraction Needed):** https://github.com/${{ github.repository }}/releases/download/latest-apk/AvisoPulse-debug.apk" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Standard Android-Extractable ZIP:** https://github.com/${{ github.repository }}/releases/download/latest-apk/AvisoPulse-debug-android.zip" >> "$GITHUB_STEP_SUMMARY"
+          echo "- *Tip: GitHub Actions Artifacts use ZIP64 which Android's default Files app may fail to extract ('Couldn't extract'). Always use the **Direct APK** link above or **Releases -> latest-apk**.*" >> "$GITHUB_STEP_SUMMARY"

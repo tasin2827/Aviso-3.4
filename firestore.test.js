@@ -282,7 +282,7 @@ test("payment_requests: atomic creation with used_trx_ids succeeds and blocks du
   );
 });
 
-test("packages & app_config: signed-in users can read live configs, only admin can write", async () => {
+test("packages, plans, app_config & settings: signed-in users can read live configs, only admin can write", async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     await db.collection("admins").doc(ADMIN_UID).set({ role: "admin" });
@@ -292,9 +292,18 @@ test("packages & app_config: signed-in users can read live configs, only admin c
       durationDays: 20,
       enabled: true,
     });
+    await db.collection("plans").doc("30d").set({
+      name: "Pro Plan",
+      price: 150,
+      durationDays: 30,
+      enabled: true,
+    });
     await db.collection("app_config").doc("packages").set({
       proPrice: 140,
       proDays: 45,
+    });
+    await db.collection("settings").doc("packages").set({
+      usdRate: 125,
     });
   });
 
@@ -303,14 +312,81 @@ test("packages & app_config: signed-in users can read live configs, only admin c
   const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
 
   await assertFails(unauthDb.collection("packages").get());
+  await assertFails(unauthDb.collection("plans").get());
   await assertFails(unauthDb.collection("app_config").doc("packages").get());
+  await assertFails(unauthDb.collection("settings").doc("packages").get());
 
   await assertSucceeds(aliceDb.collection("packages").get());
+  await assertSucceeds(aliceDb.collection("plans").get());
   await assertSucceeds(aliceDb.collection("app_config").doc("packages").get());
+  await assertSucceeds(aliceDb.collection("settings").doc("packages").get());
 
   await assertFails(aliceDb.collection("packages").doc("15d").update({ price: 1 }));
+  await assertFails(aliceDb.collection("plans").doc("30d").update({ price: 1 }));
   await assertFails(aliceDb.collection("app_config").doc("packages").update({ proPrice: 1 }));
+  await assertFails(aliceDb.collection("settings").doc("packages").update({ usdRate: 1 }));
 
   await assertSucceeds(adminDb.collection("packages").doc("15d").update({ price: 80, durationDays: 21 }));
+  await assertSucceeds(adminDb.collection("plans").doc("30d").update({ price: 160, durationDays: 35 }));
   await assertSucceeds(adminDb.collection("app_config").doc("packages").update({ proPrice: 150, proDays: 60 }));
+  await assertSucceeds(adminDb.collection("settings").doc("packages").update({ usdRate: 130 }));
+});
+
+test("Binance payment_requests: valid payload with screenshotBase64 succeeds, admin can approve, tampering fails", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 1000);
+  const sampleBase64 = "A".repeat(120);
+
+  // Missing screenshotBase64 must fail
+  await assertFails(
+    aliceDb.collection("payment_requests").doc("bin_bad").set({
+      uid: ALICE_UID,
+      userEmail: "alice@example.com",
+      packageType: "15d",
+      durationDays: 15,
+      amount: 50,
+      amountBdt: 50,
+      amountUsd: 0.4,
+      amountCents: 40,
+      paymentMethod: "Binance",
+      binanceReceiverId: "919132377",
+      senderBinanceId: "88776655",
+      status: "pending",
+      createdAt: now,
+    })
+  );
+
+  // Valid Binance payment request succeeds without used_trx_ids
+  await assertSucceeds(
+    aliceDb.collection("payment_requests").doc("bin_req_1").set({
+      uid: ALICE_UID,
+      userEmail: "alice@example.com",
+      packageType: "15d",
+      durationDays: 15,
+      amount: 50,
+      amountBdt: 50,
+      amountUsd: 0.4,
+      amountCents: 40,
+      paymentMethod: "Binance",
+      binanceReceiverId: "919132377",
+      senderBinanceId: "88776655",
+      screenshotBase64: sampleBase64,
+      status: "pending",
+      createdAt: now,
+    })
+  );
+
+  // Owner cannot self-approve
+  await assertFails(
+    aliceDb.collection("payment_requests").doc("bin_req_1").update({ status: "approved" })
+  );
+
+  // Admin can approve Binance request without senderNumber/trxId
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("admins").doc(ADMIN_UID).set({ role: "admin" });
+  });
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  await assertSucceeds(
+    adminDb.collection("payment_requests").doc("bin_req_1").update({ status: "approved" })
+  );
 });

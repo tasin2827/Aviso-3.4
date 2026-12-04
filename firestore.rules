@@ -51,19 +51,39 @@ service cloud.firestore {
     }
 
     function isValidPaymentRequestCreate(data) {
-      return data.keys().hasAll(['uid', 'userEmail', 'packageType', 'amount', 'paymentMethod', 'senderNumber', 'trxId', 'status', 'createdAt']) &&
-             data.keys().hasOnly(['uid', 'userEmail', 'packageType', 'amount', 'durationDays', 'paymentMethod', 'senderNumber', 'trxId', 'status', 'createdAt']) &&
-             data.uid == request.auth.uid &&
-             data.userEmail is string && data.userEmail.size() <= 200 &&
-             data.packageType in ['15d', '30d'] &&
-             data.amount is int && data.amount >= 1 && data.amount <= 100000 &&
-             (!('durationDays' in data) || (data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 365)) &&
-             data.paymentMethod in ['Nagad', 'bKash'] &&
-             data.senderNumber is string && data.senderNumber.matches('^01[0-9]{9}$') &&
-             data.trxId is string && data.trxId.matches('^[A-Z0-9_\\-]{4,64}$') &&
-             data.status == 'pending' &&
-             data.createdAt is timestamp &&
-             data.createdAt <= request.time;
+      let commonValid =
+        data.uid == request.auth.uid &&
+        data.userEmail is string && data.userEmail.size() <= 200 &&
+        data.packageType in ['15d', '30d'] &&
+        data.amount is int && data.amount >= 1 && data.amount <= 100000 &&
+        (!('durationDays' in data) || (data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 365)) &&
+        (!('amountBdt' in data) || (data.amountBdt is int && data.amountBdt == data.amount)) &&
+        (!('amountUsd' in data) || (data.amountUsd is number && data.amountUsd >= 0.01 && data.amountUsd <= 2000.0)) &&
+        (!('amountCents' in data) || (data.amountCents is int && data.amountCents >= 1 && data.amountCents <= 200000)) &&
+        data.status == 'pending' &&
+        data.createdAt is timestamp &&
+        data.createdAt <= request.time;
+
+      let nagadBkashValid =
+        data.paymentMethod in ['Nagad', 'bKash'] &&
+        data.keys().hasAll(['uid', 'userEmail', 'packageType', 'amount', 'paymentMethod', 'senderNumber', 'trxId', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'userEmail', 'packageType', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'durationDays', 'paymentMethod', 'senderNumber', 'trxId', 'status', 'createdAt']) &&
+        data.senderNumber is string && data.senderNumber.matches('^01[0-9]{9}$') &&
+        data.trxId is string && data.trxId.matches('^[A-Z0-9_\\-]{4,64}$');
+
+      let binanceValid =
+        data.paymentMethod == 'Binance' &&
+        data.keys().hasAll(['uid', 'userEmail', 'packageType', 'durationDays', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'paymentMethod', 'binanceReceiverId', 'senderBinanceId', 'screenshotBase64', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'userEmail', 'packageType', 'durationDays', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'paymentMethod', 'binanceReceiverId', 'senderBinanceId', 'screenshotBase64', 'status', 'createdAt']) &&
+        data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 365 &&
+        data.amountBdt is int && data.amountBdt == data.amount &&
+        data.amountUsd is number && data.amountUsd >= 0.01 && data.amountUsd <= 2000.0 &&
+        data.amountCents is int && data.amountCents >= 1 && data.amountCents <= 200000 &&
+        data.binanceReceiverId is string && data.binanceReceiverId.size() >= 3 && data.binanceReceiverId.size() <= 64 &&
+        data.senderBinanceId is string && data.senderBinanceId.size() >= 2 && data.senderBinanceId.size() <= 100 &&
+        data.screenshotBase64 is string && data.screenshotBase64.size() >= 20 && data.screenshotBase64.size() <= 220000;
+
+      return commonValid && (nagadBkashValid || binanceValid);
     }
 
     function isValidPaymentRequestAdminUpdate(data, prev) {
@@ -71,10 +91,16 @@ service cloud.firestore {
              data.userEmail == prev.userEmail &&
              data.packageType == prev.packageType &&
              data.amount == prev.amount &&
-             (!('durationDays' in prev) || data.durationDays == prev.durationDays) &&
+             (!('durationDays' in prev) ? !('durationDays' in data) : data.durationDays == prev.durationDays) &&
+             (!('amountBdt' in prev) ? !('amountBdt' in data) : data.amountBdt == prev.amountBdt) &&
+             (!('amountUsd' in prev) ? !('amountUsd' in data) : data.amountUsd == prev.amountUsd) &&
+             (!('amountCents' in prev) ? !('amountCents' in data) : data.amountCents == prev.amountCents) &&
              data.paymentMethod == prev.paymentMethod &&
-             data.senderNumber == prev.senderNumber &&
-             data.trxId == prev.trxId &&
+             (!('senderNumber' in prev) ? !('senderNumber' in data) : data.senderNumber == prev.senderNumber) &&
+             (!('trxId' in prev) ? !('trxId' in data) : data.trxId == prev.trxId) &&
+             (!('binanceReceiverId' in prev) ? !('binanceReceiverId' in data) : data.binanceReceiverId == prev.binanceReceiverId) &&
+             (!('senderBinanceId' in prev) ? !('senderBinanceId' in data) : data.senderBinanceId == prev.senderBinanceId) &&
+             (!('screenshotBase64' in prev) ? !('screenshotBase64' in data) : data.screenshotBase64 == prev.screenshotBase64) &&
              data.createdAt == prev.createdAt &&
              data.status in ['pending', 'approved', 'rejected'] &&
              (!('rejectReason' in data) || data.rejectReason == null || (data.rejectReason is string && data.rejectReason.size() <= 300)) &&
@@ -228,7 +254,10 @@ service cloud.firestore {
       allow create: if isSignedIn() &&
                        isValidId(requestId) &&
                        isValidPaymentRequestCreate(incoming()) &&
-                       existsAfter(/databases/$(database)/documents/used_trx_ids/$(incoming().trxId));
+                       (
+                         incoming().paymentMethod == 'Binance' ||
+                         existsAfter(/databases/$(database)/documents/used_trx_ids/$(incoming().trxId))
+                       );
       allow update: if isAdmin() && isValidId(requestId) && isValidPaymentRequestAdminUpdate(incoming(), existing());
       allow delete: if isAdmin() && isValidId(requestId);
     }
@@ -271,8 +300,22 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin() && isValidId(packageId);
     }
 
-    // 8. app_config/{docId} — Admin-configured global settings & packages fallback doc
+    // 8. plans/{planId} — Admin-configured subscription plans (alternate collection)
+    match /plans/{planId} {
+      allow get: if isSignedIn() && isValidId(planId);
+      allow list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(planId);
+    }
+
+    // 9. app_config/{docId} — Admin-configured global settings & packages fallback doc
     match /app_config/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+      allow list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(docId);
+    }
+
+    // 10. settings/{docId} — Admin-configured pricing/payment settings doc
+    match /settings/{docId} {
       allow get: if isSignedIn() && isValidId(docId);
       allow list: if isSignedIn();
       allow create, update, delete: if isAdmin() && isValidId(docId);

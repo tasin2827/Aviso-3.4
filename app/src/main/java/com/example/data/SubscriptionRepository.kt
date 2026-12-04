@@ -46,6 +46,7 @@ class SubscriptionRepository(
     runCatching { Firebase.auth }.getOrElse { FirebaseAuth.getInstance() }
   }
   @Volatile private var cachedServerOffsetMs: Long? = null
+  @Volatile private var latestSyncedPackages: SubscriptionPackagesState? = null
 
   private fun requireUserId(): String {
     return auth.currentUser?.uid
@@ -229,8 +230,14 @@ class SubscriptionRepository(
           ?: "15d"
       val amount =
         (snapshot.get("amount") as? Number)?.toLong()
+          ?: (snapshot.get("amountBdt") as? Number)?.toLong()
           ?: snapshot.getString("amount")?.toLongOrNull()
           ?: 50L
+      val amountBdt =
+        (snapshot.get("amountBdt") as? Number)?.toLong()
+          ?: (snapshot.get("amount") as? Number)?.toLong()
+      val amountUsd = (snapshot.get("amountUsd") as? Number)?.toDouble()
+      val amountCents = extractPositiveInt(snapshot.get("amountCents"))
       val durationDays =
         extractPositiveInt(
           snapshot.get("durationDays")
@@ -240,6 +247,9 @@ class SubscriptionRepository(
       val paymentMethod = snapshot.getString("paymentMethod") ?: "Nagad"
       val senderNumber = snapshot.getString("senderNumber").orEmpty()
       val trxId = snapshot.getString("trxId").orEmpty()
+      val binanceReceiverId = snapshot.getString("binanceReceiverId")
+      val senderBinanceId = snapshot.getString("senderBinanceId")
+      val screenshotBase64 = snapshot.getString("screenshotBase64")
       val status = snapshot.getString("status")?.trim() ?: "pending"
       val rejectReason = snapshot.getString("rejectReason")
       val approvedAt =
@@ -260,10 +270,16 @@ class SubscriptionRepository(
         userEmail = userEmail,
         packageType = packageType,
         amount = amount,
+        amountBdt = amountBdt,
+        amountUsd = amountUsd,
+        amountCents = amountCents,
         durationDays = durationDays,
         paymentMethod = paymentMethod,
         senderNumber = senderNumber,
         trxId = trxId,
+        binanceReceiverId = binanceReceiverId,
+        senderBinanceId = senderBinanceId,
+        screenshotBase64 = screenshotBase64,
         status = status,
         rejectReason = rejectReason,
         approvedAt = approvedAt,
@@ -318,6 +334,18 @@ class SubscriptionRepository(
         clean.toIntOrNull()?.takeIf { it > 0 }
           ?: clean.toDoubleOrNull()?.toInt()?.takeIf { it > 0 }
           ?: Regex("\\d+").find(clean)?.value?.toIntOrNull()?.takeIf { it > 0 }
+      }
+      else -> null
+    }
+  }
+
+  private fun extractPositiveDouble(raw: Any?): Double? {
+    return when (raw) {
+      is Number -> raw.toDouble().takeIf { it > 0.0 && it.isFinite() }
+      is String -> {
+        val clean = raw.trim().replace("$", "").replace(",", "")
+        clean.toDoubleOrNull()?.takeIf { it > 0.0 && it.isFinite() }
+          ?: Regex("\\d+(?:\\.\\d+)?").find(clean)?.value?.toDoubleOrNull()?.takeIf { it > 0.0 && it.isFinite() }
       }
       else -> null
     }
@@ -656,6 +684,50 @@ class SubscriptionRepository(
         ),
         fallback = fallback.features,
       )
+    val usdRate =
+      extractPositiveDouble(
+        findFieldAny(
+          data,
+          "usdRate",
+          "usd_rate",
+          "bdtPerUsd",
+          "bdt_per_usd",
+          "dollarRate",
+          "dollar_rate",
+          "exchangeRate",
+          "exchange_rate",
+          "usdToBdt",
+          "usd_to_bdt",
+        ),
+      ) ?: fallback.usdRate
+    val priceUsd =
+      extractPositiveDouble(
+        findFieldAny(
+          data,
+          "priceUsd",
+          "price_usd",
+          "usdPrice",
+          "usd_price",
+          "usd",
+          "dollarPrice",
+          "dollar_price",
+          "amountUsd",
+          "amount_usd",
+        ),
+      ) ?: fallback.priceUsd
+    val usdCents =
+      extractPositiveInt(
+        findFieldAny(
+          data,
+          "usdCents",
+          "usd_cents",
+          "priceCents",
+          "price_cents",
+          "cents",
+          "amountCents",
+          "amount_cents",
+        ),
+      ) ?: fallback.usdCents
     return SubscriptionPackageConfig(
       packageType = slot,
       name = name,
@@ -665,6 +737,9 @@ class SubscriptionRepository(
       description = description,
       features = features,
       durationLabel = durationLabel,
+      usdRate = usdRate,
+      priceUsd = priceUsd,
+      usdCents = usdCents,
     )
   }
 
@@ -697,14 +772,6 @@ class SubscriptionRepository(
     defaultConfig: SubscriptionPackageConfig,
   ): PackageCandidate {
     if (current == null) return incoming
-    if (incoming.priorityWeight != current.priorityWeight) {
-      // Strictly prefer higher-authority source (e.g., packages/15d > packages/basic > app_config/*),
-      // EXCEPT if BOTH have explicit updatedAt timestamps and the lower-weight source was edited more recently.
-      if (incoming.updatedMs > 0L && current.updatedMs > 0L) {
-        return if (incoming.updatedMs >= current.updatedMs) incoming else current
-      }
-      return if (incoming.priorityWeight > current.priorityWeight) incoming else current
-    }
     if (incoming.updatedMs > 0L && current.updatedMs > 0L) {
       return if (incoming.updatedMs >= current.updatedMs) incoming else current
     }
@@ -713,6 +780,9 @@ class SubscriptionRepository(
     }
     if (current.updatedMs > 0L && incoming.updatedMs == 0L) {
       return current
+    }
+    if (incoming.priorityWeight != current.priorityWeight) {
+      return if (incoming.priorityWeight > current.priorityWeight) incoming else current
     }
     val incomingCustomized = incoming.config != defaultConfig
     val currentCustomized = current.config != defaultConfig
@@ -726,12 +796,18 @@ class SubscriptionRepository(
     packageEntries: List<Pair<String, Map<String, Any?>>>,
     configEntries: List<Pair<String, Map<String, Any?>>>,
     referenceNowMs: Long = currentTrueServerTimeMs() ?: System.currentTimeMillis(),
+    planEntries: List<Pair<String, Map<String, Any?>>> = emptyList(),
+    settingsEntries: List<Pair<String, Map<String, Any?>>> = emptyList(),
+    syncError: String? = null,
+    syncDebugInfo: String = "",
   ): SubscriptionPackagesState {
     val defaults = SubscriptionPackagesState()
     var basicCand: PackageCandidate? = null
     var proCand: PackageCandidate? = null
     var nagadNumber = ""
     var bkashNumber = ""
+    var binancePayId = ""
+    var globalUsdRate: Double? = null
 
     fun extractPaymentNumbersFromMap(source: Map<String, Any?>) {
       extractString(
@@ -766,6 +842,33 @@ class SubscriptionRepository(
           "bkash",
         ),
       )?.let { bkashNumber = it }
+      extractString(
+        findFieldAny(
+          source,
+          "binancePayId",
+          "binance_pay_id",
+          "binanceId",
+          "binance_id",
+          "binanceReceiverId",
+          "binance_receiver_id",
+          "binance",
+        ),
+      )?.let { binancePayId = it }
+      extractPositiveDouble(
+        findFieldAny(
+          source,
+          "usdRate",
+          "usd_rate",
+          "bdtPerUsd",
+          "bdt_per_usd",
+          "dollarRate",
+          "dollar_rate",
+          "exchangeRate",
+          "exchange_rate",
+          "usdToBdt",
+          "usd_to_bdt",
+        ),
+      )?.let { globalUsdRate = it }
       for (nestedKey in listOf("payment", "payments", "settings", "contact", "config", "data")) {
         findMapField(source, nestedKey)?.let { nested ->
           extractPaymentNumbersFromMap(nested)
@@ -846,10 +949,10 @@ class SubscriptionRepository(
       }
     }
 
-    // 1. Parse all app_config/* documents (sorted oldest->newest by updatedAt)
-    val sortedConfigEntries = configEntries.sortedBy { extractUpdatedMs(it.second) }
+    // 1. Parse all app_config/* and settings/* documents (sorted oldest->newest by updatedAt)
+    val allConfigEntries = (settingsEntries + configEntries).sortedBy { extractUpdatedMs(it.second) }
     val configUnmatched = mutableListOf<Pair<SubscriptionPackageConfig, Long>>()
-    for ((docId, configData) in sortedConfigEntries) {
+    for ((docId, configData) in allConfigEntries) {
       val docUpdatedMs = extractUpdatedMs(configData)
       extractPaymentNumbersFromMap(configData)
 
@@ -895,10 +998,18 @@ class SubscriptionRepository(
         }
       }
 
-      // Flat fields on app_config doc (e.g. basicPrice, proPrice, 15dPrice, basicDate, proDate)
+      // Flat fields on app_config / settings doc (e.g. basicPrice, proPrice, 15dPrice, basicDate, proDate)
       val flatBasicPrice =
         extractPositiveInt(
           findFieldAny(configData, "basicPrice", "basic_price", "15dPrice", "15d_price", "price15d", "priceBasic", "basicAmount", "pkg1Price", "plan1Price"),
+        )
+      val flatBasicPriceUsd =
+        extractPositiveDouble(
+          findFieldAny(configData, "basicPriceUsd", "basic_price_usd", "15dPriceUsd", "pkg1PriceUsd", "basicUsd"),
+        )
+      val flatBasicUsdCents =
+        extractPositiveInt(
+          findFieldAny(configData, "basicUsdCents", "basic_usd_cents", "15dUsdCents", "basicCents"),
         )
       val flatBasicDayRaw =
         findFieldAny(
@@ -934,7 +1045,10 @@ class SubscriptionRepository(
         findFieldAny(configData, "basicEnabled", "basic_enabled", "15dEnabled", "basicActive")
       val flatBasicFeatures =
         findFieldAny(configData, "basicFeatures", "basic_features", "15dFeatures")
-      if (flatBasicPrice != null || flatBasicDays != null || flatBasicLabel != null || flatBasicName != null || flatBasicDesc != null || flatBasicEnabled != null || flatBasicFeatures != null) {
+      if (flatBasicPrice != null || flatBasicPriceUsd != null || flatBasicUsdCents != null ||
+        flatBasicDays != null || flatBasicLabel != null || flatBasicName != null ||
+        flatBasicDesc != null || flatBasicEnabled != null || flatBasicFeatures != null
+      ) {
         val base = basicCand?.config ?: defaults.basic
         offerSlot(
           "15d",
@@ -946,6 +1060,8 @@ class SubscriptionRepository(
             description = flatBasicDesc ?: base.description,
             features = extractFeatures(flatBasicFeatures, base.features),
             durationLabel = flatBasicLabel ?: base.durationLabel,
+            priceUsd = flatBasicPriceUsd ?: base.priceUsd,
+            usdCents = flatBasicUsdCents ?: base.usdCents,
           ),
           docUpdatedMs,
           priorityWeight = 1,
@@ -955,6 +1071,14 @@ class SubscriptionRepository(
       val flatProPrice =
         extractPositiveInt(
           findFieldAny(configData, "proPrice", "pro_price", "30dPrice", "30d_price", "price30d", "pricePro", "proAmount", "pkg2Price", "plan2Price"),
+        )
+      val flatProPriceUsd =
+        extractPositiveDouble(
+          findFieldAny(configData, "proPriceUsd", "pro_price_usd", "30dPriceUsd", "pkg2PriceUsd", "proUsd"),
+        )
+      val flatProUsdCents =
+        extractPositiveInt(
+          findFieldAny(configData, "proUsdCents", "pro_usd_cents", "30dUsdCents", "proCents"),
         )
       val flatProDayRaw =
         findFieldAny(
@@ -990,7 +1114,10 @@ class SubscriptionRepository(
         findFieldAny(configData, "proEnabled", "pro_enabled", "30dEnabled", "proActive")
       val flatProFeatures =
         findFieldAny(configData, "proFeatures", "pro_features", "30dFeatures")
-      if (flatProPrice != null || flatProDays != null || flatProLabel != null || flatProName != null || flatProDesc != null || flatProEnabled != null || flatProFeatures != null) {
+      if (flatProPrice != null || flatProPriceUsd != null || flatProUsdCents != null ||
+        flatProDays != null || flatProLabel != null || flatProName != null ||
+        flatProDesc != null || flatProEnabled != null || flatProFeatures != null
+      ) {
         val base = proCand?.config ?: defaults.pro
         offerSlot(
           "30d",
@@ -1002,6 +1129,8 @@ class SubscriptionRepository(
             description = flatProDesc ?: base.description,
             features = extractFeatures(flatProFeatures, base.features),
             durationLabel = flatProLabel ?: base.durationLabel,
+            priceUsd = flatProPriceUsd ?: base.priceUsd,
+            usdCents = flatProUsdCents ?: base.usdCents,
           ),
           docUpdatedMs,
           priorityWeight = 1,
@@ -1016,24 +1145,33 @@ class SubscriptionRepository(
       }
     }
 
-    // 2. Parse all packages/{packageId} documents
-    // Canonical IDs ("15d", "30d") receive weight 4; other matched IDs/names receive weight 3;
+    // 2. Parse all plans/{planId} and packages/{packageId} documents
+    // Canonical packages ("15d", "30d") receive weight 4; other matched packages/plans receive weight 3;
     // unmatched docs (sorted by order -> durationDays -> price) receive weight 2 (> app_config weight 1).
+    val combinedPkgEntries =
+      planEntries.map { it to false } + packageEntries.map { it to true }
     val hasZeroOrder =
-      packageEntries.any { (_, data) ->
+      combinedPkgEntries.any { (entry, _) ->
         extractNonNegativeInt(
-          findFieldAny(data, "order", "slot", "index", "sortOrder", "sort_order", "position"),
+          findFieldAny(entry.second, "order", "slot", "index", "sortOrder", "sort_order", "position"),
         ) == 0
       }
-    val sortedPkgEntries = packageEntries.sortedBy { extractUpdatedMs(it.second) }
+    val sortedPkgEntries = combinedPkgEntries.sortedBy { extractUpdatedMs(it.first.second) }
     val pkgUnmatched = mutableListOf<Triple<SubscriptionPackageConfig, Long, Int>>()
-    for ((docId, data) in sortedPkgEntries) {
+    for ((entry, isPackagesColl) in sortedPkgEntries) {
+      val (docId, data) = entry
       extractPaymentNumbersFromMap(data)
       val docUpdatedMs = extractUpdatedMs(data)
       val slot = resolveSlotFromMap(docId, data, zeroBasedOrder = hasZeroOrder)
       val cleanDocId = docId.trim().lowercase(Locale.US)
       val isCanonicalId = (cleanDocId == "15d" || cleanDocId == "30d")
-      val weight = if (isCanonicalId) 4 else 3
+      val weight =
+        when {
+          isPackagesColl && isCanonicalId -> 4
+          isPackagesColl -> 3
+          isCanonicalId -> 3
+          else -> 2
+        }
       when (slot) {
         "15d" -> offerSlot("15d", parsePackageMap(docId, data, defaults.basic, referenceNowMs), docUpdatedMs, priorityWeight = weight)
         "30d" -> offerSlot("30d", parsePackageMap(docId, data, defaults.pro, referenceNowMs), docUpdatedMs, priorityWeight = weight)
@@ -1069,20 +1207,41 @@ class SubscriptionRepository(
       }
     }
 
+    val resolvedRate = (globalUsdRate ?: AppConfig.DEFAULT_BDT_PER_USD).takeIf { it > 0.0 } ?: AppConfig.DEFAULT_BDT_PER_USD
+    val finalBasic = (basicCand?.config ?: defaults.basic).let { cfg ->
+      if (globalUsdRate != null && cfg.usdRate == defaults.basic.usdRate) cfg.copy(usdRate = resolvedRate) else cfg
+    }
+    val finalPro = (proCand?.config ?: defaults.pro).let { cfg ->
+      if (globalUsdRate != null && cfg.usdRate == defaults.pro.usdRate) cfg.copy(usdRate = resolvedRate) else cfg
+    }
+
     return SubscriptionPackagesState(
-      basic = basicCand?.config ?: defaults.basic,
-      pro = proCand?.config ?: defaults.pro,
+      basic = finalBasic,
+      pro = finalPro,
       nagadNumber = nagadNumber,
       bkashNumber = bkashNumber,
+      binancePayId = binancePayId,
+      usdRate = resolvedRate,
+      syncError = syncError,
+      syncDebugInfo = syncDebugInfo,
     )
   }
 
   private fun mergePackagesSources(
     packageDocs: List<DocumentSnapshot>,
+    planDocs: List<DocumentSnapshot>,
     configDocs: List<DocumentSnapshot>,
+    settingsDocs: List<DocumentSnapshot>,
+    syncError: String? = null,
+    syncDebugInfo: String = "",
   ): SubscriptionPackagesState {
     val pkgEntries =
       packageDocs.mapNotNull { doc ->
+        val data = doc.takeIf { it.exists() }?.data ?: return@mapNotNull null
+        doc.id to data
+      }
+    val planEntries =
+      planDocs.mapNotNull { doc ->
         val data = doc.takeIf { it.exists() }?.data ?: return@mapNotNull null
         doc.id to data
       }
@@ -1091,156 +1250,262 @@ class SubscriptionRepository(
         val data = doc.takeIf { it.exists() }?.data ?: return@mapNotNull null
         doc.id to data
       }
-    return mergePackagesFromMaps(pkgEntries, cfgEntries)
+    val settingsEntries =
+      settingsDocs.mapNotNull { doc ->
+        val data = doc.takeIf { it.exists() }?.data ?: return@mapNotNull null
+        doc.id to data
+      }
+    val state =
+      mergePackagesFromMaps(
+        packageEntries = pkgEntries,
+        configEntries = cfgEntries,
+        planEntries = planEntries,
+        settingsEntries = settingsEntries,
+        syncError = syncError,
+        syncDebugInfo = syncDebugInfo,
+      )
+    latestSyncedPackages = state
+    return state
   }
 
   fun observePackages(): Flow<SubscriptionPackagesState> = callbackFlow {
     val stateLock = Any()
     var latestPackageDocs: List<DocumentSnapshot> = emptyList()
+    var latestPlanDocs: List<DocumentSnapshot> = emptyList()
     var latestConfigDocs: List<DocumentSnapshot> = emptyList()
-    var hasPackagesSnap = false
-    var hasConfigSnap = false
+    var latestSettingsDocs: List<DocumentSnapshot> = emptyList()
+    var hasAnySnapshot = false
     var packagesFromServer = false
+    var plansFromServer = false
     var configFromServer = false
+    var settingsFromServer = false
+    val collectionErrors = mutableMapOf<String, String>()
     var isClosed = false
+
+    fun buildErrorSummary(): String? {
+      if (collectionErrors.isEmpty()) return null
+      return collectionErrors.entries.joinToString("; ") { "${it.key}: ${it.value}" }
+    }
 
     fun emitMergedIfReady() {
       val merged =
         synchronized(stateLock) {
-          if (isClosed || !hasPackagesSnap || !hasConfigSnap) return
-          mergePackagesSources(latestPackageDocs, latestConfigDocs)
+          if (isClosed || !hasAnySnapshot) return
+          val debugSummary =
+            "pkg=${latestPackageDocs.size}, plans=${latestPlanDocs.size}, cfg=${latestConfigDocs.size}, set=${latestSettingsDocs.size}"
+          val totalDocs =
+            latestPackageDocs.size + latestPlanDocs.size + latestConfigDocs.size + latestSettingsDocs.size
+          val errSummary = if (totalDocs == 0 || collectionErrors.values.any { it.contains("PERMISSION_DENIED", true) }) {
+            buildErrorSummary()
+          } else {
+            null
+          }
+          mergePackagesSources(
+            packageDocs = latestPackageDocs,
+            planDocs = latestPlanDocs,
+            configDocs = latestConfigDocs,
+            settingsDocs = latestSettingsDocs,
+            syncError = errSummary,
+            syncDebugInfo = debugSummary,
+          )
         }
+      android.util.Log.i(
+        "SubscriptionRepo",
+        "Packages synced [${merged.syncDebugInfo}]: basic=${merged.basic.price}TK/${merged.basic.durationDays}d, pro=${merged.pro.price}TK/${merged.pro.durationDays}d, err=${merged.syncError}",
+      )
       trySend(merged)
     }
 
     // Immediately pull fresh server copy on attach and seed local snapshot state cleanly
     launch {
-      fetchPackageSnapshotsFromServer()?.let { (pkgDocs, pkgIsServer, cfgDocs, cfgIsServer) ->
+      fetchPackageSnapshotsFromServer()?.let { snaps ->
         synchronized(stateLock) {
           if (isClosed) return@launch
-          if (!packagesFromServer || pkgIsServer) {
-            latestPackageDocs = pkgDocs
-            hasPackagesSnap = true
-            if (pkgIsServer) packagesFromServer = true
+          if (!packagesFromServer || snaps.packagesFromServer) {
+            latestPackageDocs = snaps.packageDocs
+            if (snaps.packagesFromServer) packagesFromServer = true
           }
-          if (!configFromServer || cfgIsServer) {
-            latestConfigDocs = cfgDocs
-            hasConfigSnap = true
-            if (cfgIsServer) configFromServer = true
+          if (!plansFromServer || snaps.plansFromServer) {
+            latestPlanDocs = snaps.planDocs
+            if (snaps.plansFromServer) plansFromServer = true
           }
+          if (!configFromServer || snaps.configFromServer) {
+            latestConfigDocs = snaps.configDocs
+            if (snaps.configFromServer) configFromServer = true
+          }
+          if (!settingsFromServer || snaps.settingsFromServer) {
+            latestSettingsDocs = snaps.settingsDocs
+            if (snaps.settingsFromServer) settingsFromServer = true
+          }
+          snaps.errors.forEach { (k, v) -> collectionErrors[k] = v }
+          hasAnySnapshot = true
         }
         emitMergedIfReady()
       }
     }
 
     var packagesReg: com.google.firebase.firestore.ListenerRegistration? = null
+    var plansReg: com.google.firebase.firestore.ListenerRegistration? = null
     var configReg: com.google.firebase.firestore.ListenerRegistration? = null
+    var settingsReg: com.google.firebase.firestore.ListenerRegistration? = null
 
-    fun attachPackagesListener() {
-      packagesReg?.remove()
-      packagesReg =
-        db.collection("packages")
+    fun listenCollection(
+      collectionName: String,
+      assignReg: (com.google.firebase.firestore.ListenerRegistration) -> Unit,
+      alreadyFromServer: () -> Boolean,
+      onUpdate: (docs: List<DocumentSnapshot>, isFromCache: Boolean) -> Unit,
+    ) {
+      val reg =
+        db.collection(collectionName)
           .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
             if (error != null) {
-              android.util.Log.w("SubscriptionRepo", "observePackages(packages): ${error.message}")
+              val msg = error.message ?: error.code.name
+              android.util.Log.w("SubscriptionRepo", "observePackages($collectionName): $msg")
+              synchronized(stateLock) {
+                collectionErrors[collectionName] = msg
+                hasAnySnapshot = true
+              }
+              emitMergedIfReady()
               if (!isClosed) {
                 launch {
                   delay(3_000L)
-                  if (!isClosed) attachPackagesListener()
+                  if (!isClosed) listenCollection(collectionName, assignReg, alreadyFromServer, onUpdate)
                 }
               }
               return@addSnapshotListener
             }
             val isFromCache = snapshot?.metadata?.isFromCache == true
+            val docs = snapshot?.documents.orEmpty()
+            android.util.Log.d(
+              "SubscriptionRepo",
+              "observePackages($collectionName) cache=$isFromCache docs=${docs.map { it.id }}",
+            )
             val shouldEmit =
               synchronized(stateLock) {
+                collectionErrors.remove(collectionName)
                 if (isClosed) false
-                else if (isFromCache && packagesFromServer) false
+                else if (isFromCache && alreadyFromServer()) false
                 else {
-                  latestPackageDocs = snapshot?.documents.orEmpty()
-                  hasPackagesSnap = true
-                  if (!isFromCache) packagesFromServer = true
-                  hasConfigSnap
+                  onUpdate(docs, isFromCache)
+                  hasAnySnapshot = true
+                  true
                 }
               }
             if (shouldEmit) emitMergedIfReady()
           }
+      assignReg(reg)
     }
 
-    fun attachConfigListener() {
-      configReg?.remove()
-      configReg =
-        db.collection("app_config")
-          .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
-            if (error != null) {
-              android.util.Log.w("SubscriptionRepo", "observePackages(app_config): ${error.message}")
-              if (!isClosed) {
-                launch {
-                  delay(3_000L)
-                  if (!isClosed) attachConfigListener()
-                }
-              }
-              return@addSnapshotListener
-            }
-            val isFromCache = snapshot?.metadata?.isFromCache == true
-            val shouldEmit =
-              synchronized(stateLock) {
-                if (isClosed) false
-                else if (isFromCache && configFromServer) false
-                else {
-                  latestConfigDocs = snapshot?.documents.orEmpty()
-                  hasConfigSnap = true
-                  if (!isFromCache) configFromServer = true
-                  hasPackagesSnap
-                }
-              }
-            if (shouldEmit) emitMergedIfReady()
-          }
-    }
-
-    attachPackagesListener()
-    attachConfigListener()
+    listenCollection(
+      collectionName = "packages",
+      assignReg = { packagesReg?.remove(); packagesReg = it },
+      alreadyFromServer = { packagesFromServer },
+      onUpdate = { docs, isFromCache ->
+        latestPackageDocs = docs
+        if (!isFromCache) packagesFromServer = true
+      },
+    )
+    listenCollection(
+      collectionName = "plans",
+      assignReg = { plansReg?.remove(); plansReg = it },
+      alreadyFromServer = { plansFromServer },
+      onUpdate = { docs, isFromCache ->
+        latestPlanDocs = docs
+        if (!isFromCache) plansFromServer = true
+      },
+    )
+    listenCollection(
+      collectionName = "app_config",
+      assignReg = { configReg?.remove(); configReg = it },
+      alreadyFromServer = { configFromServer },
+      onUpdate = { docs, isFromCache ->
+        latestConfigDocs = docs
+        if (!isFromCache) configFromServer = true
+      },
+    )
+    listenCollection(
+      collectionName = "settings",
+      assignReg = { settingsReg?.remove(); settingsReg = it },
+      alreadyFromServer = { settingsFromServer },
+      onUpdate = { docs, isFromCache ->
+        latestSettingsDocs = docs
+        if (!isFromCache) settingsFromServer = true
+      },
+    )
 
     awaitClose {
       synchronized(stateLock) {
         isClosed = true
       }
       packagesReg?.remove()
+      plansReg?.remove()
       configReg?.remove()
+      settingsReg?.remove()
     }
   }
 
   private data class ServerPackageSnapshots(
     val packageDocs: List<DocumentSnapshot>,
     val packagesFromServer: Boolean,
+    val planDocs: List<DocumentSnapshot>,
+    val plansFromServer: Boolean,
     val configDocs: List<DocumentSnapshot>,
     val configFromServer: Boolean,
+    val settingsDocs: List<DocumentSnapshot>,
+    val settingsFromServer: Boolean,
+    val errors: Map<String, String> = emptyMap(),
   )
+
+  private suspend fun fetchCollectionDocs(collectionName: String): Triple<List<DocumentSnapshot>, Boolean, String?> {
+    return try {
+      val serverSnap = db.collection(collectionName).get(Source.SERVER).awaitTask()
+      android.util.Log.i(
+        "SubscriptionRepo",
+        "SERVER read $collectionName -> ${serverSnap.documents.size} docs: ${serverSnap.documents.map { "${it.id}=${it.data}" }}",
+      )
+      Triple(serverSnap.documents, true, null)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (serverErr: Exception) {
+      val errMsg = serverErr.message ?: serverErr.javaClass.simpleName
+      android.util.Log.w("SubscriptionRepo", "SERVER read $collectionName failed: $errMsg")
+      val cacheSnap = runCatching { db.collection(collectionName).get().awaitTask() }.getOrNull()
+      if (cacheSnap != null) {
+        Triple(cacheSnap.documents, false, errMsg)
+      } else {
+        Triple(emptyList(), false, errMsg)
+      }
+    }
+  }
 
   private suspend fun fetchPackageSnapshotsFromServer(): ServerPackageSnapshots? {
     return try {
       coroutineScope {
-        val pkgDeferred = async {
-          val serverSnap = runCatching { db.collection("packages").get(Source.SERVER).awaitTask() }.getOrNull()
-          if (serverSnap != null) {
-            serverSnap.documents to true
-          } else {
-            val cacheSnap = runCatching { db.collection("packages").get().awaitTask() }.getOrNull()
-            cacheSnap?.documents.orEmpty() to false
-          }
+        val pkgDeferred = async { fetchCollectionDocs("packages") }
+        val planDeferred = async { fetchCollectionDocs("plans") }
+        val cfgDeferred = async { fetchCollectionDocs("app_config") }
+        val setDeferred = async { fetchCollectionDocs("settings") }
+        val (pkgDocs, pkgServer, pkgErr) = pkgDeferred.await()
+        val (planDocs, planServer, planErr) = planDeferred.await()
+        val (cfgDocs, cfgServer, cfgErr) = cfgDeferred.await()
+        val (setDocs, setServer, setErr) = setDeferred.await()
+        val errs = buildMap {
+          if (pkgErr != null) put("packages", pkgErr)
+          if (planErr != null) put("plans", planErr)
+          if (cfgErr != null) put("app_config", cfgErr)
+          if (setErr != null) put("settings", setErr)
         }
-        val cfgDeferred = async {
-          val serverSnap = runCatching { db.collection("app_config").get(Source.SERVER).awaitTask() }.getOrNull()
-          if (serverSnap != null) {
-            serverSnap.documents to true
-          } else {
-            val cacheSnap = runCatching { db.collection("app_config").get().awaitTask() }.getOrNull()
-            cacheSnap?.documents.orEmpty() to false
-          }
-        }
-        val (pkgDocs, pkgServer) = pkgDeferred.await()
-        val (cfgDocs, cfgServer) = cfgDeferred.await()
-        ServerPackageSnapshots(pkgDocs, pkgServer, cfgDocs, cfgServer)
+        ServerPackageSnapshots(
+          packageDocs = pkgDocs,
+          packagesFromServer = pkgServer,
+          planDocs = planDocs,
+          plansFromServer = planServer,
+          configDocs = cfgDocs,
+          configFromServer = cfgServer,
+          settingsDocs = setDocs,
+          settingsFromServer = setServer,
+          errors = errs,
+        )
       }
     } catch (e: CancellationException) {
       throw e
@@ -1252,7 +1517,23 @@ class SubscriptionRepository(
 
   suspend fun fetchPackagesFromServer(): SubscriptionPackagesState? {
     val snaps = fetchPackageSnapshotsFromServer() ?: return null
-    return mergePackagesSources(snaps.packageDocs, snaps.configDocs)
+    val totalDocs = snaps.packageDocs.size + snaps.planDocs.size + snaps.configDocs.size + snaps.settingsDocs.size
+    val debugInfo =
+      "pkg=${snaps.packageDocs.size}, plans=${snaps.planDocs.size}, cfg=${snaps.configDocs.size}, set=${snaps.settingsDocs.size}"
+    val syncErr =
+      if (totalDocs == 0 || snaps.errors.values.any { it.contains("PERMISSION_DENIED", true) }) {
+        snaps.errors.entries.takeIf { it.isNotEmpty() }?.joinToString("; ") { "${it.key}: ${it.value}" }
+      } else {
+        null
+      }
+    return mergePackagesSources(
+      packageDocs = snaps.packageDocs,
+      planDocs = snaps.planDocs,
+      configDocs = snaps.configDocs,
+      settingsDocs = snaps.settingsDocs,
+      syncError = syncErr,
+      syncDebugInfo = debugInfo,
+    )
   }
 
   fun pickBestPaymentRequest(
@@ -1333,7 +1614,7 @@ class SubscriptionRepository(
           val allRequests =
             snapshot?.documents?.mapNotNull { doc -> parsePaymentRequestFromSnapshot(doc) }.orEmpty()
           val nowMs = currentTrueServerTimeMs() ?: System.currentTimeMillis()
-          trySend(pickBestPaymentRequest(allRequests, nowMs))
+          trySend(pickBestPaymentRequest(allRequests, nowMs, latestSyncedPackages ?: SubscriptionPackagesState()))
         }
     awaitClose { reg.remove() }
   }
@@ -1361,7 +1642,7 @@ class SubscriptionRepository(
           .getOrElse { query.get().awaitTask() }
       val allRequests = snap.documents.mapNotNull { doc -> parsePaymentRequestFromSnapshot(doc) }
       val nowMs = currentTrueServerTimeMs() ?: System.currentTimeMillis()
-      Result.success(pickBestPaymentRequest(allRequests, nowMs))
+      Result.success(pickBestPaymentRequest(allRequests, nowMs, latestSyncedPackages ?: SubscriptionPackagesState()))
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -1498,33 +1779,51 @@ class SubscriptionRepository(
     userEmail: String,
     packageType: String,
     paymentMethod: PaymentMethod,
-    senderNumber: String,
-    trxId: String,
+    senderNumber: String = "",
+    trxId: String = "",
     livePackage: SubscriptionPackageConfig? = null,
+    senderBinanceId: String = "",
+    screenshotBase64: String = "",
   ): Result<Unit> {
-    val normalizedPhone = senderNumber.trim()
-    val normalizedTrx = trxId.trim().uppercase()
-    if (!Regex("^01\\d{9}$").matches(normalizedPhone)) {
-      return Result.failure(IllegalArgumentException("Enter a valid 11-digit number starting with 01."))
-    }
-    if (!Regex("^[A-Z0-9_\\-]{4,64}$").matches(normalizedTrx)) {
-      return Result.failure(
-        IllegalArgumentException("Enter a valid Transaction ID (4-64 letters/digits)."),
-      )
-    }
     if (packageType != "15d" && packageType != "30d") {
       return Result.failure(IllegalArgumentException("Invalid package selected."))
     }
 
+    val isBinance = paymentMethod == PaymentMethod.BINANCE
+    val cleanBinanceId = senderBinanceId.trim()
+    val cleanScreenshot = screenshotBase64.trim()
+    val normalizedPhone = senderNumber.trim()
+    val normalizedTrx = trxId.trim().uppercase()
+
+    if (isBinance) {
+      if (cleanBinanceId.length < 2 || cleanBinanceId.length > 100) {
+        return Result.failure(IllegalArgumentException("Enter your valid Binance ID."))
+      }
+      if (cleanScreenshot.length < 20 || cleanScreenshot.length > 220_000) {
+        return Result.failure(IllegalArgumentException("Select a payment screenshot (max 150 KB)."))
+      }
+    } else {
+      if (!Regex("^01\\d{9}$").matches(normalizedPhone)) {
+        return Result.failure(IllegalArgumentException("Enter a valid 11-digit number starting with 01."))
+      }
+      if (!Regex("^[A-Z0-9_\\-]{4,64}$").matches(normalizedTrx)) {
+        return Result.failure(
+          IllegalArgumentException("Enter a valid Transaction ID (4-64 letters/digits)."),
+        )
+      }
+    }
+
     return try {
       val uid = requireUserId()
-      val serverPkg = fetchPackagesFromServer()?.forType(packageType)
-      val resolvedPkg = serverPkg ?: livePackage ?: SubscriptionPackagesState().forType(packageType)
+      val serverPackages = fetchPackagesFromServer()
+      val resolvedPkg = serverPackages?.forType(packageType) ?: livePackage ?: SubscriptionPackagesState().forType(packageType)
       if (!resolvedPkg.enabled) {
         return Result.failure(IllegalStateException("This package is currently disabled by Admin."))
       }
       val amount = resolvedPkg.price.coerceIn(1, 100_000)
       val durationDays = resolvedPkg.durationDays.coerceIn(1, 365)
+      val amountCents = resolvedPkg.effectiveUsdCents()
+      val amountUsd = resolvedPkg.effectiveUsd()
 
       val existingReqs =
         db.collection("payment_requests")
@@ -1539,38 +1838,64 @@ class SubscriptionRepository(
         )
       }
 
-      val usedTrxRef = db.collection("used_trx_ids").document(normalizedTrx)
       val requestRef = db.collection("payment_requests").document()
 
-      db.runTransaction { tx ->
-        val usedSnap = tx.get(usedTrxRef)
-        if (usedSnap.exists()) {
-          throw IllegalStateException("This Transaction ID has already been submitted.")
-        }
-        tx.set(
-          usedTrxRef,
-          mapOf(
-            "uid" to uid,
-            "createdAt" to FieldValue.serverTimestamp(),
-          ),
-        )
-        tx.set(
-          requestRef,
+      if (isBinance) {
+        val receiverId =
+          serverPackages?.binancePayId?.takeIf { it.isNotBlank() } ?: AppConfig.BINANCE_PAY_ID
+        requestRef.set(
           mapOf(
             "uid" to uid,
             "userEmail" to userEmail.trim(),
             "packageType" to packageType,
-            "amount" to amount,
             "durationDays" to durationDays,
+            "amount" to amount,
+            "amountBdt" to amount,
+            "amountUsd" to amountUsd,
+            "amountCents" to amountCents,
             "paymentMethod" to paymentMethod.label,
-            "senderNumber" to normalizedPhone,
-            "trxId" to normalizedTrx,
+            "binanceReceiverId" to receiverId,
+            "senderBinanceId" to cleanBinanceId,
+            "screenshotBase64" to cleanScreenshot,
             "status" to "pending",
             "createdAt" to FieldValue.serverTimestamp(),
           ),
-        )
-        null
-      }.awaitTask()
+        ).awaitTask()
+      } else {
+        val usedTrxRef = db.collection("used_trx_ids").document(normalizedTrx)
+        db.runTransaction { tx ->
+          val usedSnap = tx.get(usedTrxRef)
+          if (usedSnap.exists()) {
+            throw IllegalStateException("This Transaction ID has already been submitted.")
+          }
+          tx.set(
+            usedTrxRef,
+            mapOf(
+              "uid" to uid,
+              "createdAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+          tx.set(
+            requestRef,
+            mapOf(
+              "uid" to uid,
+              "userEmail" to userEmail.trim(),
+              "packageType" to packageType,
+              "amount" to amount,
+              "amountBdt" to amount,
+              "amountUsd" to amountUsd,
+              "amountCents" to amountCents,
+              "durationDays" to durationDays,
+              "paymentMethod" to paymentMethod.label,
+              "senderNumber" to normalizedPhone,
+              "trxId" to normalizedTrx,
+              "status" to "pending",
+              "createdAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+          null
+        }.awaitTask()
+      }
 
       Result.success(Unit)
     } catch (e: CancellationException) {

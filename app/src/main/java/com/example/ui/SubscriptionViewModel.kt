@@ -179,9 +179,19 @@ class SubscriptionViewModel(
     method: PaymentMethod,
     senderNumber: String,
     trxId: String,
+    senderBinanceId: String = "",
+    screenshotBase64: String = "",
     onSuccessCloseSheet: () -> Unit,
   ) {
-    gatekeeper.submitPayment(packageType, method, senderNumber, trxId, onSuccessCloseSheet)
+    gatekeeper.submitPayment(
+      packageType = packageType,
+      method = method,
+      senderNumber = senderNumber,
+      trxId = trxId,
+      senderBinanceId = senderBinanceId,
+      screenshotBase64 = screenshotBase64,
+      onSuccessCloseSheet = onSuccessCloseSheet,
+    )
   }
 
   fun redeemCode(code: String, boxPackageType: String, onSuccessClear: () -> Unit) {

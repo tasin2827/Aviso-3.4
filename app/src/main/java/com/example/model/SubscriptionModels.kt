@@ -5,6 +5,8 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
+import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class PlanType(val raw: String, val displayLabel: String) {
   NONE("none", "No Plan"),
@@ -30,6 +32,7 @@ enum class PlanType(val raw: String, val displayLabel: String) {
 enum class PaymentMethod(val label: String) {
   NAGAD("Nagad"),
   BKASH("bKash"),
+  BINANCE("Binance"),
 }
 
 enum class PaymentStatus(val raw: String) {
@@ -74,10 +77,16 @@ data class PaymentRequest(
   val userEmail: String = "",
   val packageType: String = "15d",
   val amount: Long = 50L,
+  val amountBdt: Long? = null,
+  val amountUsd: Double? = null,
+  val amountCents: Int? = null,
   val durationDays: Int? = null,
   val paymentMethod: String = "Nagad",
   val senderNumber: String = "",
   val trxId: String = "",
+  val binanceReceiverId: String? = null,
+  val senderBinanceId: String? = null,
+  val screenshotBase64: String? = null,
   val status: String = "pending",
   val rejectReason: String? = null,
   val approvedAt: Timestamp? = null,
@@ -97,7 +106,31 @@ data class SubscriptionPackageConfig(
   val description: String = "",
   val features: List<String> = emptyList(),
   val durationLabel: String = "",
-)
+  val usdRate: Double = 125.0,
+  val priceUsd: Double? = null,
+  val usdCents: Int? = null,
+) {
+  fun effectiveUsdCents(): Int {
+    val explicitCents = usdCents
+    if (explicitCents != null && explicitCents > 0) return explicitCents
+    val explicitUsd = priceUsd
+    if (explicitUsd != null && explicitUsd > 0.0) {
+      return (explicitUsd * 100.0).roundToInt().coerceAtLeast(1)
+    }
+    val rate = usdRate.takeIf { it > 0.0 } ?: 125.0
+    return ((price.toDouble() / rate) * 100.0).roundToInt().coerceAtLeast(1)
+  }
+
+  fun effectiveUsd(): Double = effectiveUsdCents() / 100.0
+
+  fun formattedUsd(): String = String.format(Locale.US, "$%.2f", effectiveUsd())
+
+  fun formattedUsdWithCents(): String = "${formattedUsd()} (${effectiveUsdCents()} Cents)"
+
+  fun formattedBdt(): String = "$price ৳"
+
+  fun formattedCombinedPrice(): String = "$price ৳ • ${formattedUsdWithCents()}"
+}
 
 data class SubscriptionPackagesState(
   val basic: SubscriptionPackageConfig =
@@ -118,6 +151,10 @@ data class SubscriptionPackagesState(
     ),
   val nagadNumber: String = "",
   val bkashNumber: String = "",
+  val binancePayId: String = "",
+  val usdRate: Double = 125.0,
+  val syncError: String? = null,
+  val syncDebugInfo: String = "",
 ) {
   fun forType(packageType: String): SubscriptionPackageConfig {
     val clean = packageType.trim().lowercase()

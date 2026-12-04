@@ -625,6 +625,8 @@ class SubscriptionGatekeeper(
     method: PaymentMethod,
     senderNumber: String,
     trxId: String,
+    senderBinanceId: String = "",
+    screenshotBase64: String = "",
     onSuccessCloseSheet: () -> Unit,
   ) {
     val authUser = authRepository.currentUser() ?: return
@@ -639,6 +641,8 @@ class SubscriptionGatekeeper(
           senderNumber = senderNumber,
           trxId = trxId,
           livePackage = livePkg,
+          senderBinanceId = senderBinanceId,
+          screenshotBase64 = screenshotBase64,
         )
       _gateState.update { state ->
         state.copy(
