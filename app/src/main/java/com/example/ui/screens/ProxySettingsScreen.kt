@@ -1,9 +1,14 @@
 package com.example.ui.screens
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,18 +24,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +59,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,13 +69,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.AutomationSettings
 import com.example.model.AutomationUiState
 import com.example.model.ProxyConfig
 import com.example.model.ProxyProtocol
+import com.example.model.ProxyTestResult
 import com.example.model.UserAgentMode
+import com.example.proxy.ProxyManager
+import kotlinx.coroutines.launch
 import com.example.ui.components.CyberGlassCard
 import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerChipButton
@@ -99,6 +115,7 @@ fun ProxySettingsScreen(
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val coroutineScope = rememberCoroutineScope()
 
   var enabled by remember { mutableStateOf(state.proxyConfig.enabled) }
   var protocol by remember { mutableStateOf(state.proxyConfig.protocol) }
@@ -110,6 +127,41 @@ fun ProxySettingsScreen(
   var quickPasteText by remember { mutableStateOf("") }
   var showClearCookiesDialog by remember { mutableStateOf(false) }
 
+  val nordServers = ProxyManager.NORD_SOCKS_SERVERS
+  var selectedNordServer by remember {
+    mutableStateOf(
+      nordServers.firstOrNull { it.host.equals(state.proxyConfig.host.trim(), ignoreCase = true) }
+        ?: nordServers.first(),
+    )
+  }
+  var nordMenuExpanded by remember { mutableStateOf(false) }
+  var nordUsername by remember {
+    mutableStateOf(
+      if (nordServers.any { it.host.equals(state.proxyConfig.host.trim(), ignoreCase = true) }) {
+        state.proxyConfig.username
+      } else {
+        ""
+      },
+    )
+  }
+  var nordPassword by remember {
+    mutableStateOf(
+      if (nordServers.any { it.host.equals(state.proxyConfig.host.trim(), ignoreCase = true) }) {
+        state.proxyConfig.password
+      } else {
+        ""
+      },
+    )
+  }
+  var showNordPassword by remember { mutableStateOf(false) }
+  var appIpResult by remember { mutableStateOf(ProxyTestResult()) }
+
+  val isNordConnected =
+    state.proxyConfig.enabled &&
+      state.proxyConfig.protocol == ProxyProtocol.SOCKS5 &&
+      state.proxyConfig.port == ProxyManager.NORD_SOCKS_PORT &&
+      nordServers.any { it.host.equals(state.proxyConfig.host.trim(), ignoreCase = true) }
+
   LaunchedEffect(state.proxyConfig) {
     enabled = state.proxyConfig.enabled
     protocol = state.proxyConfig.protocol
@@ -117,6 +169,13 @@ fun ProxySettingsScreen(
     portText = state.proxyConfig.port.toString()
     username = state.proxyConfig.username
     password = state.proxyConfig.password
+    val matchedNord =
+      nordServers.firstOrNull { it.host.equals(state.proxyConfig.host.trim(), ignoreCase = true) }
+    if (matchedNord != null) {
+      selectedNordServer = matchedNord
+      if (state.proxyConfig.username.isNotBlank()) nordUsername = state.proxyConfig.username
+      if (state.proxyConfig.password.isNotBlank()) nordPassword = state.proxyConfig.password
+    }
   }
 
   fun currentDraftConfig(): ProxyConfig =
@@ -404,6 +463,351 @@ fun ProxySettingsScreen(
       }
     }
 
+    // 1B. Built-In NordVPN (App-Only Mode)
+    CyberGlassCard(borderColor = if (isNordConnected) CyberEmerald else CyberCyan.copy(alpha = 0.6f)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            Icons.Filled.VpnKey,
+            contentDescription = null,
+            tint = if (isNordConnected) CyberEmerald else CyberCyan,
+            modifier = Modifier.size(22.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Column {
+            Text("NordVPN (App-Only Mode)", style = MaterialTheme.typography.titleLarge, color = CyberTextPrimary)
+            Text(
+              text = "SOCKS5 Port ${ProxyManager.NORD_SOCKS_PORT} · WebViews only",
+              style = MaterialTheme.typography.bodyMedium,
+              color = CyberTextSecondary,
+            )
+          }
+        }
+        if (isNordConnected) {
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = CyberEmerald.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.6f)),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+              PulsingStatusDot(color = CyberEmerald, active = true, size = 7.dp)
+              Text(
+                text = "CONNECTED • App-Only",
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                color = CyberEmerald,
+              )
+            }
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(12.dp))
+
+      Box(modifier = Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+          value = "${selectedNordServer.label} · ${selectedNordServer.host} (Port: ${ProxyManager.NORD_SOCKS_PORT})",
+          onValueChange = {},
+          readOnly = true,
+          label = { Text("Server Location (SOCKS5 Port: 1080)") },
+          trailingIcon = {
+            Icon(
+              imageVector = Icons.Filled.ArrowDropDown,
+              contentDescription = "Select NordVPN server location",
+              tint = CyberCyan,
+            )
+          },
+          singleLine = true,
+          shape = RoundedCornerShape(14.dp),
+          colors = textFieldColors,
+          modifier = Modifier.fillMaxWidth().testTag("nordvpn_server_dropdown"),
+        )
+        Box(
+          modifier =
+            Modifier.matchParentSize().clickable {
+              nordMenuExpanded = true
+            },
+        )
+        DropdownMenu(
+          expanded = nordMenuExpanded,
+          onDismissRequest = { nordMenuExpanded = false },
+          containerColor = CyberSurfaceElevated,
+        ) {
+          nordServers.forEach { server ->
+            DropdownMenuItem(
+              text = {
+                Column {
+                  Text(
+                    text = server.label,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = if (server.host == selectedNordServer.host) CyberCyan else CyberTextPrimary,
+                  )
+                  Text(
+                    text = "${server.host}:1080",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 11.sp,
+                    color = CyberTextSecondary,
+                  )
+                }
+              },
+              onClick = {
+                selectedNordServer = server
+                nordMenuExpanded = false
+              },
+            )
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
+
+      OutlinedTextField(
+        value = nordUsername,
+        onValueChange = { nordUsername = it },
+        label = { Text("NordVPN Service Username") },
+        singleLine = true,
+        shape = RoundedCornerShape(14.dp),
+        colors = textFieldColors,
+        modifier = Modifier.fillMaxWidth().testTag("nordvpn_user_input"),
+      )
+
+      Spacer(modifier = Modifier.height(8.dp))
+
+      OutlinedTextField(
+        value = nordPassword,
+        onValueChange = { nordPassword = it },
+        label = { Text("NordVPN Service Password") },
+        singleLine = true,
+        shape = RoundedCornerShape(14.dp),
+        visualTransformation = if (showNordPassword) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+          IconButton(onClick = { showNordPassword = !showNordPassword }) {
+            Icon(
+              imageVector = if (showNordPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+              contentDescription = "Toggle NordVPN password visibility",
+              tint = CyberTextSecondary,
+            )
+          }
+        },
+        colors = textFieldColors,
+        modifier = Modifier.fillMaxWidth().testTag("nordvpn_pass_input"),
+      )
+
+      Spacer(modifier = Modifier.height(6.dp))
+
+      Text(
+        text = "Note: NordVPN blocks normal email/pass on 3rd-party apps—use your Service Username & Password from Nord Account -> Manual Setup.",
+        style = MaterialTheme.typography.bodySmall,
+        color = CyberAmber,
+      )
+
+      Spacer(modifier = Modifier.height(12.dp))
+
+      if (isNordConnected) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          ShimmerSmallButton(
+            onClick = {
+              onSaveProxy(state.proxyConfig.copy(enabled = false))
+              Toast.makeText(context, "NordVPN App-Only disconnected", Toast.LENGTH_SHORT).show()
+            },
+            shape = RoundedCornerShape(14.dp),
+            minHeight = 48.dp,
+            borderTint = CyberRose.copy(alpha = 0.8f),
+            modifier = Modifier.weight(1f).height(48.dp).testTag("nordvpn_disconnect_button"),
+          ) {
+            Text("Disconnect", color = CyberRose, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+          }
+          ShimmerGradientButton(
+            onClick = {
+              val cleanUser = nordUsername.trim()
+              if (cleanUser.isBlank() || nordPassword.isBlank()) {
+                Toast.makeText(context, "Enter NordVPN Service Username & Password", Toast.LENGTH_SHORT).show()
+                return@ShimmerGradientButton
+              }
+              val cfg =
+                ProxyConfig(
+                  enabled = true,
+                  protocol = ProxyProtocol.SOCKS5,
+                  host = selectedNordServer.host,
+                  port = ProxyManager.NORD_SOCKS_PORT,
+                  username = cleanUser,
+                  password = nordPassword,
+                )
+              onSaveProxy(cfg)
+              onTestProxy(cfg)
+            },
+            enabled = !state.proxyTestResult.isTesting,
+            isLoading = state.proxyTestResult.isTesting,
+            shape = RoundedCornerShape(14.dp),
+            minHeight = 48.dp,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.weight(1.3f).height(48.dp).testTag("nordvpn_connect_button"),
+          ) {
+            Icon(Icons.Filled.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Verify IP", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+          }
+        }
+      } else {
+        ShimmerGradientButton(
+          onClick = {
+            val cleanUser = nordUsername.trim()
+            if (cleanUser.isBlank() || nordPassword.isBlank()) {
+              Toast.makeText(context, "Enter NordVPN Service Username & Password", Toast.LENGTH_SHORT).show()
+              return@ShimmerGradientButton
+            }
+            val cfg =
+              ProxyConfig(
+                enabled = true,
+                protocol = ProxyProtocol.SOCKS5,
+                host = selectedNordServer.host,
+                port = ProxyManager.NORD_SOCKS_PORT,
+                username = cleanUser,
+                password = nordPassword,
+              )
+            onSaveProxy(cfg)
+            onTestProxy(cfg)
+          },
+          enabled = !state.proxyTestResult.isTesting,
+          isLoading = state.proxyTestResult.isTesting,
+          shape = RoundedCornerShape(14.dp),
+          minHeight = 48.dp,
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("nordvpn_connect_button"),
+        ) {
+          Icon(Icons.Filled.VpnKey, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(8.dp))
+          Text("Connect NordVPN (App-Only)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
+      }
+    }
+
+    // 1C. External VPN Apps (Split-Tunnel)
+    CyberGlassCard(borderColor = CyberAccent.copy(alpha = 0.6f)) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Filled.Public, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(22.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Column {
+          Text("External VPN Apps (Split-Tunnel)", style = MaterialTheme.typography.titleLarge, color = CyberTextPrimary)
+          Text(
+            text = "Log in inside the VPN app -> Turn ON Split Tunneling -> Select ONLY this app.",
+            style = MaterialTheme.typography.bodySmall,
+            color = CyberTextSecondary,
+          )
+        }
+      }
+
+      Spacer(modifier = Modifier.height(12.dp))
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        ExternalVpnLaunchButton(
+          label = "NordVPN",
+          onClick = { launchVpnAppOrPlayStore(context, "com.nordvpn.android", "NordVPN") },
+          modifier = Modifier.weight(1f).testTag("launch_vpn_nord"),
+        )
+        ExternalVpnLaunchButton(
+          label = "ExpressVPN",
+          onClick = { launchVpnAppOrPlayStore(context, "com.expressvpn.vpn", "ExpressVPN") },
+          modifier = Modifier.weight(1f).testTag("launch_vpn_express"),
+        )
+        ExternalVpnLaunchButton(
+          label = "Bitdefender",
+          onClick = { launchVpnAppOrPlayStore(context, "com.bitdefender.vpn", "Bitdefender") },
+          modifier = Modifier.weight(1f).testTag("launch_vpn_bitdefender"),
+        )
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
+
+      ShimmerSmallButton(
+        onClick = {
+          if (appIpResult.isTesting) return@ShimmerSmallButton
+          appIpResult = ProxyTestResult(isTesting = true)
+          coroutineScope.launch {
+            appIpResult = ProxyManager.fetchDirectAppIp()
+          }
+        },
+        shape = RoundedCornerShape(14.dp),
+        minHeight = 48.dp,
+        borderTint = CyberCyan.copy(alpha = 0.75f),
+        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("check_app_ip_button"),
+      ) {
+        Icon(Icons.Filled.NetworkCheck, contentDescription = null, tint = CyberCyan, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text = if (appIpResult.isTesting) "Checking App IP..." else "Check App IP",
+          color = CyberTextPrimary,
+          fontWeight = FontWeight.Bold,
+          fontSize = 13.sp,
+        )
+      }
+
+      AnimatedVisibility(visible = appIpResult.success != null) {
+        val ok = appIpResult.success == true
+        val badgeColor = if (ok) CyberEmerald else CyberRose
+        Surface(
+          modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+          shape = RoundedCornerShape(12.dp),
+          color = badgeColor.copy(alpha = 0.14f),
+          border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.5f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (ok) {
+              PulsingStatusDot(color = CyberEmerald, active = true, size = 8.dp)
+              Spacer(modifier = Modifier.width(8.dp))
+            }
+            Icon(
+              imageVector = if (ok) Icons.Filled.CheckCircle else Icons.Filled.Error,
+              contentDescription = null,
+              tint = badgeColor,
+              modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column {
+              Text(
+                text =
+                  if (ok) "App IP: ${appIpResult.externalIp} (${appIpResult.latencyMs}ms)"
+                  else "App IP Check Failed",
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                color = badgeColor,
+              )
+              if (appIpResult.message.isNotBlank()) {
+                Text(
+                  text = appIpResult.message,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = CyberTextSecondary,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
     // 2. Automation Tuning
     CyberGlassCard {
       Text("Automation Tuning", style = MaterialTheme.typography.titleLarge, color = CyberTextPrimary)
@@ -635,4 +1039,71 @@ fun ProxySettingsScreen(
       },
     )
   }
+}
+
+@Composable
+private fun ExternalVpnLaunchButton(
+  label: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  ShimmerSmallButton(
+    onClick = onClick,
+    shape = RoundedCornerShape(12.dp),
+    minHeight = 48.dp,
+    borderTint = CyberAccent.copy(alpha = 0.65f),
+    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+    modifier = modifier.height(48.dp),
+  ) {
+    Icon(
+      imageVector = Icons.Filled.OpenInNew,
+      contentDescription = "Open $label",
+      tint = CyberCyan,
+      modifier = Modifier.size(14.dp),
+    )
+    Spacer(modifier = Modifier.width(4.dp))
+    Text(
+      text = label,
+      fontFamily = JetBrainsMonoFontFamily,
+      fontWeight = FontWeight.Bold,
+      fontSize = 11.sp,
+      color = CyberTextPrimary,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+private fun launchVpnAppOrPlayStore(
+  context: Context,
+  packageName: String,
+  displayName: String,
+) {
+  val launchIntent =
+    context.packageManager.getLaunchIntentForPackage(packageName)?.apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+  if (launchIntent != null) {
+    runCatching { context.startActivity(launchIntent) }
+      .onFailure {
+        Toast.makeText(context, "Could not open $displayName", Toast.LENGTH_SHORT).show()
+      }
+    return
+  }
+  val marketIntent =
+    Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName")).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+  val webIntent =
+    Intent(
+      Intent.ACTION_VIEW,
+      Uri.parse("https://play.google.com/store/apps/details?id=$packageName"),
+    ).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+  runCatching { context.startActivity(marketIntent) }
+    .recoverCatching { context.startActivity(webIntent) }
+    .onFailure {
+      Toast.makeText(context, "Play Store unavailable for $displayName", Toast.LENGTH_SHORT).show()
+    }
 }

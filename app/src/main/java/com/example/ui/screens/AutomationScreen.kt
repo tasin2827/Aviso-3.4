@@ -70,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.AutomationSubMode
 import com.example.model.AutomationUiState
 import com.example.model.LogEntry
@@ -289,15 +290,24 @@ private fun LiveWebSection(
   onResumeFromCaptcha: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val liveTabFromMgr by webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
+  val webViewGen by webViewManager.webViewGeneration.collectAsStateWithLifecycle()
+
+  LaunchedEffect(state.activeWebTab) {
+    webViewManager.setActiveLiveWebTab(state.activeWebTab)
+  }
+
+  val activeTab = liveTabFromMgr
+  val currentTabKey = "${activeTab}_$webViewGen"
+
   if (state.isFullscreenWeb) {
     Box(modifier = modifier.fillMaxSize()) {
       var containerRef by remember { mutableStateOf<FrameLayout?>(null) }
-      val activeTab = state.activeWebTab
 
-      DisposableEffect(activeTab) {
+      DisposableEffect(Unit) {
         onDispose {
           containerRef?.let { container ->
-            webViewManager.detachFromContainer(activeTab, container)
+            webViewManager.detachPersistentContainer(container)
           }
         }
       }
@@ -306,12 +316,15 @@ private fun LiveWebSection(
         factory = { ctx ->
           FrameLayout(ctx).also { frame ->
             containerRef = frame
-            webViewManager.attachToContainer(activeTab, frame, ctx)
+            frame.tag = currentTabKey
+            webViewManager.syncPersistentContainer(activeTab, frame, ctx)
           }
         },
         update = { frame ->
           containerRef = frame
-          webViewManager.attachToContainer(activeTab, frame, frame.context)
+          if (frame.tag == currentTabKey) return@AndroidView
+          frame.tag = currentTabKey
+          webViewManager.syncPersistentContainer(activeTab, frame, frame.context)
         },
         modifier = Modifier.fillMaxSize(),
       )
@@ -366,26 +379,38 @@ private fun LiveWebSection(
     ) {
       WebTabChip(
         title = "Tab 1: Main",
-        selected = state.activeWebTab == 0,
-        onClick = { onSelectWebTab(0) },
+        selected = activeTab == 0,
+        onClick = {
+          webViewManager.setActiveLiveWebTab(0)
+          onSelectWebTab(0)
+        },
         modifier = Modifier.width(105.dp).testTag("web_tab_1"),
       )
       WebTabChip(
         title = "Tab 2: Viewer",
-        selected = state.activeWebTab == 1,
-        onClick = { onSelectWebTab(1) },
+        selected = activeTab == 1,
+        onClick = {
+          webViewManager.setActiveLiveWebTab(1)
+          onSelectWebTab(1)
+        },
         modifier = Modifier.width(105.dp).testTag("web_tab_2"),
       )
       WebTabChip(
         title = "Surf Main",
-        selected = state.activeWebTab == 2,
-        onClick = { onSelectWebTab(2) },
+        selected = activeTab == 2,
+        onClick = {
+          webViewManager.setActiveLiveWebTab(2)
+          onSelectWebTab(2)
+        },
         modifier = Modifier.width(105.dp).testTag("web_tab_surf_main"),
       )
       WebTabChip(
         title = "Surf Viewer",
-        selected = state.activeWebTab == 3,
-        onClick = { onSelectWebTab(3) },
+        selected = activeTab == 3,
+        onClick = {
+          webViewManager.setActiveLiveWebTab(3)
+          onSelectWebTab(3)
+        },
         modifier = Modifier.width(105.dp).testTag("web_tab_surf_viewer"),
       )
     }
@@ -408,7 +433,7 @@ private fun LiveWebSection(
           Icon(Icons.Filled.Home, contentDescription = "Go to aviso.bz tasks", tint = CyberAccent)
         }
         val activeUrlText =
-          when (state.activeWebTab) {
+          when (activeTab) {
             0 -> state.mainTabUrl
             1 -> state.viewerTabUrl
             2 -> state.surfMainTabUrl
@@ -501,12 +526,11 @@ private fun LiveWebSection(
 
     // Hosted WebView container (service-scoped, never destroyed on tab switch, completely unobstructed)
     var containerRef by remember { mutableStateOf<FrameLayout?>(null) }
-    val activeTab = state.activeWebTab
 
-    DisposableEffect(activeTab) {
+    DisposableEffect(Unit) {
       onDispose {
         containerRef?.let { container ->
-          webViewManager.detachFromContainer(activeTab, container)
+          webViewManager.detachPersistentContainer(container)
         }
       }
     }
@@ -520,12 +544,15 @@ private fun LiveWebSection(
         factory = { ctx ->
           FrameLayout(ctx).also { frame ->
             containerRef = frame
-            webViewManager.attachToContainer(activeTab, frame, ctx)
+            frame.tag = currentTabKey
+            webViewManager.syncPersistentContainer(activeTab, frame, ctx)
           }
         },
         update = { frame ->
           containerRef = frame
-          webViewManager.attachToContainer(activeTab, frame, frame.context)
+          if (frame.tag == currentTabKey) return@AndroidView
+          frame.tag = currentTabKey
+          webViewManager.syncPersistentContainer(activeTab, frame, frame.context)
         },
         modifier = Modifier.fillMaxSize(),
       )

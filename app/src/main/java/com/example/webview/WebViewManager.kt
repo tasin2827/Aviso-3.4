@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.http.SslError
 import android.os.Build
 import android.os.Handler
@@ -154,6 +155,16 @@ class WebViewManager(
   private val _surfViewerOpenedTimestamp = MutableStateFlow(0L)
   val surfViewerOpenedTimestamp: StateFlow<Long> = _surfViewerOpenedTimestamp.asStateFlow()
 
+  private val _activeLiveWebTab = MutableStateFlow(0)
+  val activeLiveWebTab: StateFlow<Int> = _activeLiveWebTab.asStateFlow()
+
+  private val _webViewGeneration = MutableStateFlow(0)
+  val webViewGeneration: StateFlow<Int> = _webViewGeneration.asStateFlow()
+
+  fun setActiveLiveWebTab(tabIndex: Int) {
+    _activeLiveWebTab.value = tabIndex.coerceIn(0, 3)
+  }
+
   @Volatile var lastMainError: String? = null
   @Volatile var lastViewerError: String? = null
   @Volatile var lastSurfMainError: String? = null
@@ -288,6 +299,8 @@ class WebViewManager(
 
     webView.isFocusable = true
     webView.isFocusableInTouchMode = true
+    webView.setBackgroundColor(Color.TRANSPARENT)
+    webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       runCatching {
@@ -560,9 +573,7 @@ class WebViewManager(
       }
     val resumeUrl =
       when {
-        !isSurf && isMain ->
-          _mainUrl.value.takeIf { it.startsWith("http", ignoreCase = true) }
-            ?: "https://aviso.bz/tasks-youtube"
+        !isSurf && isMain -> "https://aviso.bz/tasks-youtube"
         isSurf && isMain ->
           _surfMainUrl.value.takeIf { it.startsWith("http", ignoreCase = true) }
             ?: "https://aviso.bz/tasks-surf"
@@ -587,7 +598,16 @@ class WebViewManager(
             else -> surfViewerWebView = replacement
           }
 
+          if (!isSurf) {
+            _activeLiveWebTab.value = 0
+            setMainTabFocused(true)
+          }
+
+          val activeTab = _activeLiveWebTab.value
+          val targetTabIndex = tabIndexFor(isMain = isMain, isSurf = isSurf)
           if (parentContainer != null) {
+            replacement.visibility = View.VISIBLE
+            replacement.alpha = if (targetTabIndex == activeTab) 1f else 0f
             parentContainer.addView(
               replacement,
               FrameLayout.LayoutParams(
@@ -595,6 +615,12 @@ class WebViewManager(
                 ViewGroup.LayoutParams.MATCH_PARENT,
               ),
             )
+            val activeView = webViewForTab(activeTab)
+            if (activeView.parent === parentContainer) {
+              activeView.visibility = View.VISIBLE
+              activeView.alpha = 1f
+              parentContainer.bringChildToFront(activeView)
+            }
           } else {
             ensureOffscreenLayout(replacement)
           }
@@ -602,9 +628,15 @@ class WebViewManager(
             replacement.forceVisibleKeepAlive()
           }
           replacement.loadUrl(resumeUrl)
+          if (!isSurf && !isMain) {
+            runCatching {
+              mainWebView.loadUrl("https://aviso.bz/tasks-youtube")
+            }
+          }
+          _webViewGeneration.value = _webViewGeneration.value + 1
         }
       },
-      500L,
+      350L,
     )
   }
 
@@ -828,6 +860,9 @@ class WebViewManager(
 
           if (parentContainer != null) {
             parentContainer.removeView(oldViewer)
+            val activeTab = _activeLiveWebTab.value
+            newViewer.visibility = View.VISIBLE
+            newViewer.alpha = if (activeTab == 3) 1f else 0f
             parentContainer.addView(
               newViewer,
               FrameLayout.LayoutParams(
@@ -835,9 +870,16 @@ class WebViewManager(
                 ViewGroup.LayoutParams.MATCH_PARENT,
               ),
             )
+            val activeView = webViewForTab(activeTab)
+            if (activeView.parent === parentContainer) {
+              activeView.visibility = View.VISIBLE
+              activeView.alpha = 1f
+              parentContainer.bringChildToFront(activeView)
+            }
           } else {
             ensureOffscreenLayout(newViewer)
           }
+          _webViewGeneration.value = _webViewGeneration.value + 1
           if (keepBackgroundExecutionAlive) {
             newViewer.forceVisibleKeepAlive()
           }
@@ -881,6 +923,9 @@ class WebViewManager(
 
           if (parentContainer != null) {
             parentContainer.removeView(oldViewer)
+            val activeTab = _activeLiveWebTab.value
+            newViewer.visibility = View.VISIBLE
+            newViewer.alpha = if (activeTab == 1) 1f else 0f
             parentContainer.addView(
               newViewer,
               FrameLayout.LayoutParams(
@@ -888,9 +933,16 @@ class WebViewManager(
                 ViewGroup.LayoutParams.MATCH_PARENT,
               ),
             )
+            val activeView = webViewForTab(activeTab)
+            if (activeView.parent === parentContainer) {
+              activeView.visibility = View.VISIBLE
+              activeView.alpha = 1f
+              parentContainer.bringChildToFront(activeView)
+            }
           } else {
             ensureOffscreenLayout(newViewer)
           }
+          _webViewGeneration.value = _webViewGeneration.value + 1
           if (keepBackgroundExecutionAlive) {
             newViewer.forceVisibleKeepAlive()
           }
@@ -929,6 +981,9 @@ class WebViewManager(
 
         if (parentContainer != null) {
           parentContainer.removeView(oldViewer)
+          val activeTab = _activeLiveWebTab.value
+          newViewer.visibility = View.VISIBLE
+          newViewer.alpha = if (activeTab == 1) 1f else 0f
           parentContainer.addView(
             newViewer,
             FrameLayout.LayoutParams(
@@ -936,9 +991,16 @@ class WebViewManager(
               ViewGroup.LayoutParams.MATCH_PARENT,
             ),
           )
+          val activeView = webViewForTab(activeTab)
+          if (activeView.parent === parentContainer) {
+            activeView.visibility = View.VISIBLE
+            activeView.alpha = 1f
+            parentContainer.bringChildToFront(activeView)
+          }
         } else {
           ensureOffscreenLayout(newViewer)
         }
+        _webViewGeneration.value = _webViewGeneration.value + 1
         if (keepBackgroundExecutionAlive) {
           newViewer.forceVisibleKeepAlive()
         }
@@ -996,26 +1058,50 @@ class WebViewManager(
     }
   }
 
-  fun attachToContainer(tabIndex: Int, container: FrameLayout, uiContext: Context) {
-    val webView = webViewForTab(tabIndex)
-    val wrapper = wrapperForTab(tabIndex)
-    wrapper.baseContext = uiContext
-
-    if (webView.parent === container) {
-      return
+  fun syncPersistentContainer(activeTab: Int, container: FrameLayout, uiContext: Context) {
+    val safeActive = activeTab.coerceIn(0, 3)
+    for (idx in 0..3) {
+      val webView = webViewForTab(idx)
+      val wrapper = wrapperForTab(idx)
+      wrapper.baseContext = uiContext
+      if (webView.parent !== container) {
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        container.addView(
+          webView,
+          FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+          ),
+        )
+      }
+      webView.visibility = View.VISIBLE
+      webView.alpha = if (idx == safeActive) 1f else 0f
     }
-    (webView.parent as? ViewGroup)?.let { oldParent ->
-      oldParent.removeView(webView)
-    }
-    container.removeAllViews()
-    container.addView(
-      webView,
-      FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        ViewGroup.LayoutParams.MATCH_PARENT,
-      ),
-    )
+    val activeWebView = webViewForTab(safeActive)
+    activeWebView.visibility = View.VISIBLE
+    activeWebView.alpha = 1f
+    container.bringChildToFront(activeWebView)
     ensureActiveTimers()
+  }
+
+  fun detachPersistentContainer(container: FrameLayout) {
+    for (idx in 0..3) {
+      val webView = webViewForTab(idx)
+      val wrapper = wrapperForTab(idx)
+      if (webView.parent === container) {
+        container.removeView(webView)
+      }
+      wrapper.baseContext = appContext
+      webView.visibility = View.VISIBLE
+      webView.alpha = 1f
+      ensureOffscreenLayout(webView)
+    }
+    // CRITICAL: NEVER call webView.onPause() or webView.pauseTimers()
+    resumeTimersOnly()
+  }
+
+  fun attachToContainer(tabIndex: Int, container: FrameLayout, uiContext: Context) {
+    syncPersistentContainer(tabIndex, container, uiContext)
   }
 
   fun detachFromContainer(tabIndex: Int, container: FrameLayout) {

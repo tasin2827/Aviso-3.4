@@ -250,4 +250,76 @@ class ProxyManager(
   fun shutdown() {
     bridge.destroy()
   }
+
+  data class NordVpnServer(
+    val host: String,
+    val label: String,
+  ) {
+    val displayText: String get() = "$label ($host)"
+  }
+
+  companion object {
+    const val NORD_SOCKS_PORT = 1080
+
+    val NORD_SOCKS_SERVERS: List<NordVpnServer> =
+      listOf(
+        NordVpnServer("us.socks.nordhold.net", "USA"),
+        NordVpnServer("new-york.us.socks.nordhold.net", "New York"),
+        NordVpnServer("atlanta.us.socks.nordhold.net", "Atlanta"),
+        NordVpnServer("chicago.us.socks.nordhold.net", "Chicago"),
+        NordVpnServer("dallas.us.socks.nordhold.net", "Dallas"),
+        NordVpnServer("los-angeles.us.socks.nordhold.net", "Los Angeles"),
+        NordVpnServer("nl.socks.nordhold.net", "Netherlands"),
+        NordVpnServer("amsterdam.nl.socks.nordhold.net", "Amsterdam"),
+        NordVpnServer("se.socks.nordhold.net", "Sweden"),
+        NordVpnServer("stockholm.se.socks.nordhold.net", "Stockholm"),
+      )
+
+    suspend fun fetchDirectAppIp(): ProxyTestResult =
+      withContext(Dispatchers.IO) {
+        try {
+          val client =
+            OkHttpClient.Builder()
+              .connectTimeout(12, TimeUnit.SECONDS)
+              .readTimeout(12, TimeUnit.SECONDS)
+              .build()
+          val startMs = SystemClock.elapsedRealtime()
+          val request = Request.Builder().url("https://api.ipify.org?format=json").get().build()
+          client.newCall(request).execute().use { response ->
+            val latency = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+              return@withContext ProxyTestResult(
+                isTesting = false,
+                success = false,
+                latencyMs = latency,
+                message = "HTTP ${response.code}: ${body.take(80)}",
+              )
+            }
+            val ip = JSONObject(body).optString("ip", "").trim()
+            if (ip.isBlank()) {
+              return@withContext ProxyTestResult(
+                isTesting = false,
+                success = false,
+                latencyMs = latency,
+                message = "Unexpected response from ipify",
+              )
+            }
+            ProxyTestResult(
+              isTesting = false,
+              success = true,
+              externalIp = ip,
+              latencyMs = latency,
+              message = "Active App IP: $ip (${latency}ms)",
+            )
+          }
+        } catch (e: Exception) {
+          ProxyTestResult(
+            isTesting = false,
+            success = false,
+            message = e.message ?: e.javaClass.simpleName,
+          )
+        }
+      }
+  }
 }
