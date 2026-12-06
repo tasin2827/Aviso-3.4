@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -245,7 +246,7 @@ fun AutomationScreen(
     AnimatedContent(
       targetState = state.automationSubMode,
       transitionSpec = {
-        (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 32 }) togetherWith fadeOut(tween(160))
+        (fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 24 }) togetherWith fadeOut(tween(180))
       },
       label = "automationSubModeTransition",
       modifier = Modifier.weight(1f),
@@ -290,42 +291,16 @@ private fun LiveWebSection(
   onResumeFromCaptcha: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val liveTabFromMgr by webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
-  val webViewGen by webViewManager.webViewGeneration.collectAsStateWithLifecycle()
+  val activeTab by webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
 
   LaunchedEffect(state.activeWebTab) {
     webViewManager.setActiveLiveWebTab(state.activeWebTab)
   }
 
-  val activeTab = liveTabFromMgr
-  val currentTabKey = "${activeTab}_$webViewGen"
-
   if (state.isFullscreenWeb) {
     Box(modifier = modifier.fillMaxSize()) {
-      var containerRef by remember { mutableStateOf<FrameLayout?>(null) }
-
-      DisposableEffect(Unit) {
-        onDispose {
-          containerRef?.let { container ->
-            webViewManager.detachPersistentContainer(container)
-          }
-        }
-      }
-
-      AndroidView(
-        factory = { ctx ->
-          FrameLayout(ctx).also { frame ->
-            containerRef = frame
-            frame.tag = currentTabKey
-            webViewManager.syncPersistentContainer(activeTab, frame, ctx)
-          }
-        },
-        update = { frame ->
-          containerRef = frame
-          if (frame.tag == currentTabKey) return@AndroidView
-          frame.tag = currentTabKey
-          webViewManager.syncPersistentContainer(activeTab, frame, frame.context)
-        },
+      LiveWebHostSlot(
+        webViewManager = webViewManager,
         modifier = Modifier.fillMaxSize(),
       )
 
@@ -524,40 +499,75 @@ private fun LiveWebSection(
       }
     }
 
-    // Hosted WebView container (service-scoped, never destroyed on tab switch, completely unobstructed)
-    var containerRef by remember { mutableStateOf<FrameLayout?>(null) }
-
-    DisposableEffect(Unit) {
-      onDispose {
-        containerRef?.let { container ->
-          webViewManager.detachPersistentContainer(container)
-        }
-      }
-    }
-
+    // Hosted WebView container (service-scoped, isolated from 1s AutomationUiState recompositions)
     Surface(
       modifier = Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(16.dp)),
-      color = CyberBg,
+      color = Color.White,
       border = BorderStroke(1.dp, CyberAccent.copy(alpha = 0.35f)),
     ) {
-      AndroidView(
-        factory = { ctx ->
-          FrameLayout(ctx).also { frame ->
-            containerRef = frame
-            frame.tag = currentTabKey
-            webViewManager.syncPersistentContainer(activeTab, frame, ctx)
-          }
-        },
-        update = { frame ->
-          containerRef = frame
-          if (frame.tag == currentTabKey) return@AndroidView
-          frame.tag = currentTabKey
-          webViewManager.syncPersistentContainer(activeTab, frame, frame.context)
-        },
+      LiveWebHostSlot(
+        webViewManager = webViewManager,
         modifier = Modifier.fillMaxSize(),
       )
     }
   }
+}
+
+@Composable
+private fun LiveWebHostSlot(
+  webViewManager: WebViewManager,
+  modifier: Modifier = Modifier,
+) {
+  val activeTab by webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
+  val viewerVersion by webViewManager.viewerVersion.collectAsStateWithLifecycle()
+  val surfViewerVersion by webViewManager.surfViewerVersion.collectAsStateWithLifecycle()
+
+  PersistentWebViewHost(
+    webViewManager = webViewManager,
+    activeTab = activeTab,
+    viewerVersion = viewerVersion,
+    surfViewerVersion = surfViewerVersion,
+    modifier = modifier,
+  )
+}
+
+@Composable
+private fun PersistentWebViewHost(
+  webViewManager: WebViewManager,
+  activeTab: Int,
+  viewerVersion: Int,
+  surfViewerVersion: Int,
+  modifier: Modifier = Modifier,
+) {
+  val stateKey = "$activeTab-$viewerVersion-$surfViewerVersion"
+  var containerRef by remember { mutableStateOf<FrameLayout?>(null) }
+
+  DisposableEffect(webViewManager) {
+    onDispose {
+      containerRef?.let { container ->
+        webViewManager.detachPersistentContainer(container)
+      }
+    }
+  }
+
+  AndroidView(
+    factory = { ctx ->
+      FrameLayout(ctx).apply {
+        setBackgroundColor(android.graphics.Color.WHITE)
+      }.also { frame ->
+        containerRef = frame
+        frame.tag = stateKey
+        webViewManager.syncPersistentContainer(activeTab, frame, ctx)
+      }
+    },
+    update = { frame ->
+      containerRef = frame
+      if (frame.tag == stateKey) return@AndroidView
+      frame.tag = stateKey
+      webViewManager.syncPersistentContainer(activeTab, frame, frame.context)
+    },
+    modifier = modifier,
+  )
 }
 
 @Composable

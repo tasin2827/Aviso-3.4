@@ -111,7 +111,7 @@ fun CyberGlassCard(
               colors = listOf(CyberAccent.copy(alpha = 0.08f), Color.Transparent)
             )
           )
-          .animateContentSize(animationSpec = tween(durationMillis = 250))
+          .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow))
           .padding(16.dp),
       content = content,
     )

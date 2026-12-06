@@ -27,6 +27,7 @@ import com.example.data.SubscriptionGatekeeper
 import com.example.model.AutomationTaskMode
 import com.example.model.AutomationUiState
 import com.example.model.EngineStatus
+import com.example.model.LogLevel
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -111,6 +112,7 @@ class AutomationForegroundService : Service() {
     when (intent?.action) {
       ACTION_STOP -> {
         isExplicitStop = true
+        engine.log(LogLevel.WARN, "Automation stopped: manual Stop command received")
         surfSupervisorJob?.cancel()
         surfSupervisorJob = null
         gatekeeper.stopServiceMonitoring()
@@ -126,16 +128,16 @@ class AutomationForegroundService : Service() {
       }
       ACTION_MUTE_CAPTCHA -> {
         captchaAlertManager.silenceAlert()
-        runCatching {
-          notificationManager.notify(NOTIFICATION_ID, buildNotification(engine.uiState.value))
-        }
+        postNotificationThrottled(engine.uiState.value, forceImmediate = true)
       }
       ACTION_START -> {
         isExplicitStop = false
         acquireLocks()
         registerScreenStateReceiver()
         webViewManager.setBackgroundKeepAlive(true)
-        startForegroundCompat(buildNotification(engine.uiState.value))
+        val initialNotification = buildNotification(engine.uiState.value)
+        lastNotificationMs = System.currentTimeMillis()
+        startForegroundCompat(initialNotification)
         attachCallbacks()
         gatekeeper.startServiceMonitoring()
         engine.startAutomation()
@@ -158,9 +160,7 @@ class AutomationForegroundService : Service() {
             surfingEngine.stopSurfing()
           }
           startSurfSupervisor()
-          runCatching {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification(engine.uiState.value))
-          }
+          postNotificationThrottled(engine.uiState.value)
         }
       }
       ACTION_WATCHDOG_RESUME, null -> {
@@ -168,7 +168,9 @@ class AutomationForegroundService : Service() {
         acquireLocks()
         registerScreenStateReceiver()
         webViewManager.setBackgroundKeepAlive(true)
-        startForegroundCompat(buildNotification(engine.uiState.value))
+        val resumeNotification = buildNotification(engine.uiState.value)
+        lastNotificationMs = System.currentTimeMillis()
+        startForegroundCompat(resumeNotification)
         attachCallbacks()
         if (engine.isSessionActive()) {
           gatekeeper.startServiceMonitoring()
@@ -200,6 +202,7 @@ class AutomationForegroundService : Service() {
               startSurfSupervisor()
               scheduleWatchdog(this@AutomationForegroundService, 30_000L)
             } else {
+              engine.log(LogLevel.STATE, "Service stopped: no active persisted run remaining")
               cancelWatchdog(this@AutomationForegroundService)
               releaseLocks()
               stopForeground(STOP_FOREGROUND_REMOVE)
@@ -247,45 +250,38 @@ class AutomationForegroundService : Service() {
     runCatching { startForeground(NOTIFICATION_ID, notification) }
   }
 
+  private fun postNotificationThrottled(
+    state: AutomationUiState,
+    forceImmediate: Boolean = false,
+  ) {
+    val now = System.currentTimeMillis()
+    val captchaState = captchaAlertManager.state.value
+    if (!forceImmediate && now - lastNotificationMs < MIN_NOTIFY_INTERVAL_MS) {
+      return
+    }
+    lastNotifiedStatus = state.status
+    lastNotifiedCaptchaActive = captchaState.isActive
+    lastNotifiedCaptchaRinging = captchaState.isRinging
+    lastNotificationMs = now
+    runCatching {
+      if (wakeLock?.isHeld != true) {
+        wakeLock?.acquire(24L * 3600L * 1000L)
+      }
+      notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+    }
+  }
+
   private fun attachCallbacks() {
     (application as AvisoPulseApp).container.serviceNotificationTrigger = {
-      val captchaState = captchaAlertManager.state.value
-      val now = System.currentTimeMillis()
-      val changed =
-        captchaState.isActive != lastNotifiedCaptchaActive ||
-          captchaState.isRinging != lastNotifiedCaptchaRinging
-      if (changed || now - lastNotificationMs >= 2_500L) {
-        lastNotifiedCaptchaActive = captchaState.isActive
-        lastNotifiedCaptchaRinging = captchaState.isRinging
-        lastNotificationMs = now
-        runCatching {
-          notificationManager.notify(NOTIFICATION_ID, buildNotification(engine.uiState.value))
-        }
-      }
+      postNotificationThrottled(engine.uiState.value)
     }
     engine.attachServiceCallbacks(
       onNotify = { state ->
-        val now = System.currentTimeMillis()
-        val captchaState = captchaAlertManager.state.value
-        val statusChanged =
-          state.status != lastNotifiedStatus ||
-            captchaState.isActive != lastNotifiedCaptchaActive ||
-            captchaState.isRinging != lastNotifiedCaptchaRinging
-        if (statusChanged || now - lastNotificationMs >= 3_000L) {
-          lastNotifiedStatus = state.status
-          lastNotifiedCaptchaActive = captchaState.isActive
-          lastNotifiedCaptchaRinging = captchaState.isRinging
-          lastNotificationMs = now
-          runCatching {
-            if (wakeLock?.isHeld != true) {
-              wakeLock?.acquire(24L * 3600L * 1000L)
-            }
-            notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
-          }
-        }
+        postNotificationThrottled(state)
       },
       onCompleted = {
         isExplicitStop = true
+        engine.log(LogLevel.STATE, "Service stopped: selected automation timer completed")
         surfSupervisorJob?.cancel()
         surfSupervisorJob = null
         gatekeeper.stopServiceMonitoring()
@@ -297,6 +293,9 @@ class AutomationForegroundService : Service() {
         stopSelf()
       },
     )
+    gatekeeper.onLogDiagnostic = { diagnostic ->
+      engine.log(LogLevel.INFO, diagnostic)
+    }
     gatekeeper.onStopEngineDueToPlanExpired = {
       stopDueToGateEvent(
         title = "Plan Expired",
@@ -335,6 +334,7 @@ class AutomationForegroundService : Service() {
 
   private fun stopDueToGateEvent(title: String, body: String) {
     isExplicitStop = true
+    engine.log(LogLevel.WARN, "Service stopped: $title — $body")
     surfSupervisorJob?.cancel()
     surfSupervisorJob = null
     gatekeeper.stopServiceMonitoring()
@@ -373,13 +373,16 @@ class AutomationForegroundService : Service() {
 
   override fun onTaskRemoved(rootIntent: Intent?) {
     if (!isExplicitStop && engine.isSessionActive()) {
-      scheduleWatchdog(this, 1_000L)
+      acquireLocks()
+      webViewManager.setBackgroundKeepAlive(true)
+      scheduleWatchdog(this, 1_500L)
     }
     super.onTaskRemoved(rootIntent)
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {
     if (!isExplicitStop && engine.isSessionActive()) {
+      engine.log(LogLevel.WARN, "Service OS timeout (fgsType=$fgsType) -> rescheduling watchdog")
       scheduleWatchdog(this, 1_500L)
     }
     stopSelf(startId)
@@ -387,6 +390,7 @@ class AutomationForegroundService : Service() {
 
   override fun onDestroy() {
     if (!isExplicitStop && engine.isSessionActive()) {
+      engine.log(LogLevel.WARN, "Service destroyed while active -> rescheduling watchdog")
       scheduleWatchdog(this, 1_500L)
     }
     if (isScreenReceiverRegistered) {
@@ -396,6 +400,7 @@ class AutomationForegroundService : Service() {
     surfSupervisorJob?.cancel()
     surfSupervisorJob = null
     (application as AvisoPulseApp).container.serviceNotificationTrigger = null
+    gatekeeper.onLogDiagnostic = null
     gatekeeper.onStopEngineDueToPlanExpired = null
     gatekeeper.onStopEngineDueToDeviceKick = null
     gatekeeper.stopServiceMonitoring()
@@ -424,17 +429,14 @@ class AutomationForegroundService : Service() {
       if (wifiLock == null) {
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         @Suppress("DEPRECATION")
-        val lockMode =
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-          } else {
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-          }
+        val lockMode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
         wifiLock =
           wm?.createWifiLock(lockMode, "AvisoPulse::AutomationWifiLock")?.apply {
             setReferenceCounted(false)
             acquire()
           }
+      } else if (wifiLock?.isHeld != true) {
+        wifiLock?.acquire()
       }
     }
   }
@@ -574,6 +576,7 @@ class AutomationForegroundService : Service() {
     const val CHANNEL_ID = "aviso_pulse_engine_channel"
     const val NOTIFICATION_ID = 4041
     const val WATCHDOG_REQ_CODE = 4042
+    private const val MIN_NOTIFY_INTERVAL_MS = 2_000L
     const val ACTION_START = "com.example.action.START_ENGINE"
     const val ACTION_STOP = "com.example.action.STOP_ENGINE"
     const val ACTION_WATCHDOG_RESUME = "com.example.action.WATCHDOG_RESUME"

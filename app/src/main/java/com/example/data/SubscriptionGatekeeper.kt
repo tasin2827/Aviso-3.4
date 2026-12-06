@@ -54,6 +54,7 @@ class SubscriptionGatekeeper(
 
   @Volatile var onStopEngineDueToPlanExpired: (() -> Unit)? = null
   @Volatile var onStopEngineDueToDeviceKick: ((String) -> Unit)? = null
+  @Volatile var onLogDiagnostic: ((String) -> Unit)? = null
 
   private val localDeviceId: String by lazy { authRepository.getPersistentDeviceId() }
 
@@ -393,8 +394,21 @@ class SubscriptionGatekeeper(
       }
 
     val nowActive = effectivePlan != PlanType.NONE && effectiveRemaining > 0L
-    // Avoid false expiration before true server clock is synced (> 0L)
-    val justExpired = cur.isPlanActive && !nowActive && hasValidServerClock
+    val verifiedExpiresAtMs =
+      if (requestAlreadySyncedToProfile) {
+        profileExpiresMs ?: 0L
+      } else {
+        maxOf(profileExpiresMs ?: 0L, reqExpiresMs ?: 0L)
+      }
+    val trueNowMs = trueServerMs ?: 0L
+    // ONLY treat as expired when true server clock (> 0L) AND verified expiration timestamp (> 0L)
+    // genuinely confirm the plan has ended (trueServerNowMs >= verifiedExpiresAtMs).
+    val hasVerifiedExpiry =
+      hasValidServerClock &&
+        trueNowMs > 0L &&
+        verifiedExpiresAtMs > 0L &&
+        trueNowMs >= verifiedExpiresAtMs
+    val justExpired = cur.isPlanActive && !nowActive && hasVerifiedExpiry
 
     if (nowActive != cur.isPlanActive ||
       effectiveRemaining != cur.remainingMs ||
@@ -411,7 +425,52 @@ class SubscriptionGatekeeper(
     }
 
     if (justExpired) {
+      onLogDiagnostic?.invoke(
+        "Subscription expired (serverNowMs=$trueNowMs >= expiresAtMs=$verifiedExpiresAtMs)"
+      )
       onStopEngineDueToPlanExpired?.invoke()
+    }
+  }
+
+  private fun computeVerifiedExpiresAtMs(
+    gateSnapshot: SubscriptionGateState,
+    evalNowMs: Long,
+  ): Long {
+    val profile = gateSnapshot.userProfile
+    val latestReq = gateSnapshot.latestPaymentRequest
+    val profilePlan = PlanType.fromRaw(profile?.planType)
+    val profileExpiresMs =
+      if (profilePlan != PlanType.NONE) profile?.expiresAt?.toDate()?.time?.takeIf { it > 0L } ?: 0L
+      else 0L
+
+    val isReqApproved =
+      latestReq != null && PaymentStatus.fromRaw(latestReq.status) == PaymentStatus.APPROVED
+    val reqExpiresMs =
+      if (isReqApproved) {
+        val explicit = latestReq?.expiresAt?.toDate()?.time?.takeIf { it > 0L }
+        if (explicit != null) {
+          explicit
+        } else {
+          val durationDays =
+            latestReq?.durationDays?.takeIf { it > 0 }
+              ?: gateSnapshot.packages.forType(latestReq?.packageType ?: "15d").durationDays
+          val reqStartMs =
+            latestReq?.approvedAt?.toDate()?.time
+              ?: latestReq?.updatedAt?.toDate()?.time
+              ?: latestReq?.createdAt?.toDate()?.time
+              ?: 0L
+          if (reqStartMs > 0L && durationDays > 0) reqStartMs + durationDays * 86_400_000L else 0L
+        }
+      } else {
+        0L
+      }
+
+    val requestAlreadySyncedToProfile =
+      isReqApproved && profile != null && profile.lastApprovedRequestId == latestReq!!.id
+    return if (requestAlreadySyncedToProfile) {
+      profile?.expiresAt?.toDate()?.time?.takeIf { it > 0L } ?: 0L
+    } else {
+      maxOf(profileExpiresMs, reqExpiresMs)
     }
   }
 
@@ -421,57 +480,83 @@ class SubscriptionGatekeeper(
       scope.launch {
         var cycle = 0
         while (isActive) {
-          val authUser = authRepository.currentUser()
-          if (authUser == null) {
-            onStopEngineDueToDeviceKick?.invoke("Session signed out.")
-            break
-          }
-          // Every 2 minutes (or if offset missing), re-sync server time cleanly via Source.SERVER
-          if (cycle % 4 == 0 || (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) <= 0L) {
-            subscriptionRepository.syncServerTime(authUser.uid)
-          }
-          recomputePlanWindow()
-
-          val cur = _gateState.value
-          val profile = cur.userProfile
-          val effectiveBoundDevice =
-            profile?.boundDeviceId?.takeIf { it.isNotBlank() }
-              ?: profile?.activeDeviceId?.takeIf { it.isNotBlank() }
-          val expectedSessionToken = authRepository.currentSessionToken()
-          val tokenMismatch =
-            !expectedSessionToken.isNullOrBlank() &&
-              profile != null &&
-              profile.activeSessionToken.isNotBlank() &&
-              profile.activeSessionToken != expectedSessionToken
-
-          if (DeviceSecurityHelper.isClonedEnvironment(appContext) ||
-            (profile != null &&
-              ((effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) || tokenMismatch))
-          ) {
-            val reason =
-              when {
-                DeviceSecurityHelper.isClonedEnvironment(appContext) -> DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
-                effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId ->
-                  AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
-                else -> "Session expired: account opened in another session."
-              }
-            onStopEngineDueToDeviceKick?.invoke(reason)
-            _gateState.update { it.copy(forceLogoutReason = reason, isPlanActive = false) }
-            authRepository.signOut()
-            break
-          }
-
-          val serverTimeReady = (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) > 0L
-          val gateSnapshot = _gateState.value
-          val hasLoadedAccountData =
-            !gateSnapshot.isLoading &&
-              (gateSnapshot.userProfile != null || gateSnapshot.latestPaymentRequest != null)
-          if (serverTimeReady && hasLoadedAccountData && !gateSnapshot.isPlanActive) {
-            _gateState.update {
-              it.copy(isPlanActive = false, remainingMs = 0L, expiredNoticePending = true)
+          try {
+            val authUser = authRepository.currentUser()
+            if (authUser == null) {
+              onLogDiagnostic?.invoke("Auth user became null during background monitor -> stopping engine")
+              onStopEngineDueToDeviceKick?.invoke("Session signed out.")
+              break
             }
-            onStopEngineDueToPlanExpired?.invoke()
-            break
+            // Every 2 minutes (or if offset missing), re-sync server time cleanly via Source.SERVER.
+            // Transient Firestore/network errors (UNAVAILABLE, timeout, offline) MUST NEVER stop automation.
+            if (cycle % 4 == 0 || (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) <= 0L) {
+              runCatching {
+                withContext(Dispatchers.IO) {
+                  withTimeoutOrNull(5_000L) {
+                    subscriptionRepository.syncServerTime(authUser.uid)
+                  }
+                }
+              }
+            }
+            recomputePlanWindow()
+
+            val cur = _gateState.value
+            val profile = cur.userProfile
+            val effectiveBoundDevice =
+              profile?.boundDeviceId?.takeIf { it.isNotBlank() }
+                ?: profile?.activeDeviceId?.takeIf { it.isNotBlank() }
+            val expectedSessionToken = authRepository.currentSessionToken()
+            val tokenMismatch =
+              !expectedSessionToken.isNullOrBlank() &&
+                profile != null &&
+                profile.activeSessionToken.isNotBlank() &&
+                profile.activeSessionToken != expectedSessionToken
+
+            if (DeviceSecurityHelper.isClonedEnvironment(appContext) ||
+              (profile != null &&
+                ((effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) || tokenMismatch))
+            ) {
+              val reason =
+                when {
+                  DeviceSecurityHelper.isClonedEnvironment(appContext) -> DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
+                  effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId ->
+                    AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
+                  else -> "Session expired: account opened in another session."
+                }
+              onLogDiagnostic?.invoke("Device/session lock triggered: $reason")
+              onStopEngineDueToDeviceKick?.invoke(reason)
+              _gateState.update { it.copy(forceLogoutReason = reason, isPlanActive = false) }
+              authRepository.signOut()
+              break
+            }
+
+            val trueServerNowMs = subscriptionRepository.currentTrueServerTimeMs() ?: 0L
+            val gateSnapshot = _gateState.value
+            val verifiedExpiresAtMs = computeVerifiedExpiresAtMs(gateSnapshot, trueServerNowMs)
+            // Strict background stop rule:
+            // NEVER stop on trueServerNowMs == 0L or transient errors; ONLY stop when BOTH
+            // trueServerNowMs > 0L AND verifiedExpiresAtMs > 0L AND trueServerNowMs >= verifiedExpiresAtMs.
+            if (trueServerNowMs > 0L &&
+              verifiedExpiresAtMs > 0L &&
+              trueServerNowMs >= verifiedExpiresAtMs &&
+              !gateSnapshot.isPlanActive
+            ) {
+              onLogDiagnostic?.invoke(
+                "Plan expiry verified in background (serverNowMs=$trueServerNowMs >= expiresAtMs=$verifiedExpiresAtMs)"
+              )
+              _gateState.update {
+                it.copy(isPlanActive = false, remainingMs = 0L, expiredNoticePending = true)
+              }
+              onStopEngineDueToPlanExpired?.invoke()
+              break
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Throwable) {
+            // Transient Firestore/network failures must never terminate active background automation
+            onLogDiagnostic?.invoke(
+              "Transient subscription sync ignored in background: ${e.message ?: e.javaClass.simpleName}"
+            )
           }
 
           cycle++

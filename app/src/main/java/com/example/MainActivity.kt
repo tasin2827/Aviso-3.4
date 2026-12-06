@@ -228,7 +228,7 @@ private fun AppGatekeeperHost(
   AnimatedContent(
     targetState = phase,
     transitionSpec = {
-      (fadeIn(tween(250)) + slideInVertically(tween(250)) { it / 28 }) togetherWith fadeOut(tween(180))
+      (fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 24 }) togetherWith fadeOut(tween(180))
     },
     label = "gatePhaseTransition",
   ) { currentPhase ->
@@ -631,7 +631,7 @@ private fun ScreenHost(
   AnimatedContent(
     targetState = selectedTab,
     transitionSpec = {
-      (fadeIn(tween(250)) + slideInVertically(tween(250)) { it / 28 }) togetherWith fadeOut(tween(180))
+      (fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 24 }) togetherWith fadeOut(tween(180))
     },
     label = "navTabTransition",
     modifier = modifier.fillMaxSize(),

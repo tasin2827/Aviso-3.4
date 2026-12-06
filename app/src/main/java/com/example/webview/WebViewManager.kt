@@ -161,6 +161,12 @@ class WebViewManager(
   private val _webViewGeneration = MutableStateFlow(0)
   val webViewGeneration: StateFlow<Int> = _webViewGeneration.asStateFlow()
 
+  private val _viewerVersion = MutableStateFlow(0)
+  val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
+
+  private val _surfViewerVersion = MutableStateFlow(0)
+  val surfViewerVersion: StateFlow<Int> = _surfViewerVersion.asStateFlow()
+
   fun setActiveLiveWebTab(tabIndex: Int) {
     _activeLiveWebTab.value = tabIndex.coerceIn(0, 3)
   }
@@ -299,7 +305,7 @@ class WebViewManager(
 
     webView.isFocusable = true
     webView.isFocusableInTouchMode = true
-    webView.setBackgroundColor(Color.TRANSPARENT)
+    webView.setBackgroundColor(Color.WHITE)
     webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -323,6 +329,17 @@ class WebViewManager(
       mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
       cacheMode = if (isMain && !isSurf) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
       userAgentString = currentUaMode.userAgent
+    }
+
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+      runCatching {
+        WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, false)
+      }
+    } else if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+      @Suppress("DEPRECATION")
+      runCatching {
+        WebSettingsCompat.setForceDark(webView.settings, WebSettingsCompat.FORCE_DARK_OFF)
+      }
     }
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.OFF_SCREEN_PRERASTER)) {
@@ -633,6 +650,13 @@ class WebViewManager(
               mainWebView.loadUrl("https://aviso.bz/tasks-youtube")
             }
           }
+          if (!isMain) {
+            if (isSurf) {
+              _surfViewerVersion.value = _surfViewerVersion.value + 1
+            } else {
+              _viewerVersion.value = _viewerVersion.value + 1
+            }
+          }
           _webViewGeneration.value = _webViewGeneration.value + 1
         }
       },
@@ -879,6 +903,7 @@ class WebViewManager(
           } else {
             ensureOffscreenLayout(newViewer)
           }
+          _surfViewerVersion.value = _surfViewerVersion.value + 1
           _webViewGeneration.value = _webViewGeneration.value + 1
           if (keepBackgroundExecutionAlive) {
             newViewer.forceVisibleKeepAlive()
@@ -942,6 +967,7 @@ class WebViewManager(
           } else {
             ensureOffscreenLayout(newViewer)
           }
+          _viewerVersion.value = _viewerVersion.value + 1
           _webViewGeneration.value = _webViewGeneration.value + 1
           if (keepBackgroundExecutionAlive) {
             newViewer.forceVisibleKeepAlive()
@@ -1000,6 +1026,7 @@ class WebViewManager(
         } else {
           ensureOffscreenLayout(newViewer)
         }
+        _viewerVersion.value = _viewerVersion.value + 1
         _webViewGeneration.value = _webViewGeneration.value + 1
         if (keepBackgroundExecutionAlive) {
           newViewer.forceVisibleKeepAlive()
@@ -1060,6 +1087,13 @@ class WebViewManager(
 
   fun syncPersistentContainer(activeTab: Int, container: FrameLayout, uiContext: Context) {
     val safeActive = activeTab.coerceIn(0, 3)
+    val expectedViews = setOf(mainWebView, viewerWebView, surfMainWebView, surfViewerWebView)
+    for (i in container.childCount - 1 downTo 0) {
+      val child = container.getChildAt(i)
+      if (child is WebView && child !in expectedViews) {
+        container.removeViewAt(i)
+      }
+    }
     for (idx in 0..3) {
       val webView = webViewForTab(idx)
       val wrapper = wrapperForTab(idx)
@@ -1080,7 +1114,9 @@ class WebViewManager(
     val activeWebView = webViewForTab(safeActive)
     activeWebView.visibility = View.VISIBLE
     activeWebView.alpha = 1f
-    container.bringChildToFront(activeWebView)
+    if (container.childCount == 0 || container.getChildAt(container.childCount - 1) !== activeWebView) {
+      container.bringChildToFront(activeWebView)
+    }
     ensureActiveTimers()
   }
 
