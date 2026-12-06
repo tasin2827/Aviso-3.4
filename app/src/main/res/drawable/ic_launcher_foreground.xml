@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/aviso_crown_pulse_logo_1796026927668"
+        android:drawable="@drawable/aviso_pro_logo_1796544209156"
         android:gravity="center" />
 </layer-list>

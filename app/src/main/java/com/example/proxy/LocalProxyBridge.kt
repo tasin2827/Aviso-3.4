@@ -53,6 +53,8 @@ class LocalProxyBridge(
   private val running = AtomicBoolean(false)
 
   @Volatile private var currentConfig: ProxyConfig = ProxyConfig()
+  @Volatile var lastErrorDetail: String = ""
+    private set
 
   val localPort: Int
     get() = serverSocket?.localPort ?: -1
@@ -173,20 +175,20 @@ class LocalProxyBridge(
           return
         }
 
-        upstream =
+        val upstreamConn =
           connectThroughUpstream(
             config = config,
             targetHost = targetHost,
             targetPort = targetPort,
             isConnectMethod = true,
             clientOut = clientOut,
-          )
-        if (upstream == null) return
+          ) ?: return
+        upstream = upstreamConn.socket
 
-        // Always confirm tunnel establishment cleanly to WebView for both SOCKS5 and HTTP/HTTPS upstream.
+        // Always confirm tunnel establishment cleanly to WebView for SOCKS5, HTTP, and HTTPS TLS upstream.
         clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
-        if (upstreamLeftoverForClient != null && upstreamLeftoverForClient!!.isNotEmpty()) {
-          clientOut.write(upstreamLeftoverForClient)
+        if (upstreamConn.leftover.isNotEmpty()) {
+          clientOut.write(upstreamConn.leftover)
         }
         clientOut.flush()
 
@@ -195,6 +197,7 @@ class LocalProxyBridge(
           upstream.getOutputStream().flush()
         }
 
+        lastErrorDetail = ""
         onHealthChanged(true, "${config.protocol.label} tunnel active")
         pumpBidirectional(client, upstream)
       } else {
@@ -211,15 +214,15 @@ class LocalProxyBridge(
         }
 
         if (config.protocol == ProxyProtocol.SOCKS5) {
-          upstream =
+          val upstreamConn =
             connectThroughUpstream(
               config = config,
               targetHost = targetHost,
               targetPort = targetPort,
               isConnectMethod = false,
               clientOut = clientOut,
-            )
-          if (upstream == null) return
+            ) ?: return
+          upstream = upstreamConn.socket
 
           val path =
             buildString {
@@ -290,11 +293,17 @@ class LocalProxyBridge(
     }
   }
 
+  private fun isTlsUpstream(config: ProxyConfig): Boolean {
+    val host = config.host.trim()
+    return config.protocol == ProxyProtocol.HTTPS ||
+      (config.port == 89 && host.endsWith(".nordvpn.com", ignoreCase = true))
+  }
+
   private fun openUpstreamProxySocket(config: ProxyConfig): Socket {
     val connectTimeoutMs = 15_000
     val handshakeTimeoutMs = 20_000
     val host = config.host.trim()
-    return if (config.protocol == ProxyProtocol.HTTPS) {
+    return if (isTlsUpstream(config)) {
       val base = Socket()
       base.tcpNoDelay = true
       base.connect(InetSocketAddress(host, config.port), connectTimeoutMs)
@@ -319,7 +328,10 @@ class LocalProxyBridge(
     }
   }
 
-  @Volatile private var upstreamLeftoverForClient: ByteArray? = null
+  private data class UpstreamConnection(
+    val socket: Socket,
+    val leftover: ByteArray,
+  )
 
   private fun connectThroughUpstream(
     config: ProxyConfig,
@@ -327,13 +339,13 @@ class LocalProxyBridge(
     targetPort: Int,
     isConnectMethod: Boolean,
     clientOut: OutputStream,
-  ): Socket? {
-    upstreamLeftoverForClient = null
+  ): UpstreamConnection? {
     val upstream =
       try {
         openUpstreamProxySocket(config)
       } catch (e: Exception) {
         val err = e.message ?: "Upstream proxy unreachable"
+        lastErrorDetail = err
         onHealthChanged(false, err)
         sendBadGateway(clientOut, err)
         return null
@@ -342,23 +354,27 @@ class LocalProxyBridge(
     activeSockets.add(upstream)
 
     return try {
-      when (config.protocol) {
-        ProxyProtocol.SOCKS5 -> {
-          performSocks5Handshake(upstream, config, targetHost, targetPort)
-        }
-        ProxyProtocol.HTTP,
-        ProxyProtocol.HTTPS -> {
-          if (isConnectMethod) {
-            upstreamLeftoverForClient =
+      val leftover =
+        when (config.protocol) {
+          ProxyProtocol.SOCKS5 -> {
+            performSocks5Handshake(upstream, config, targetHost, targetPort)
+            ByteArray(0)
+          }
+          ProxyProtocol.HTTP,
+          ProxyProtocol.HTTPS -> {
+            if (isConnectMethod) {
               performHttpProxyConnect(upstream, config, targetHost, targetPort)
+            } else {
+              ByteArray(0)
+            }
           }
         }
-      }
-      upstream
+      UpstreamConnection(upstream, leftover)
     } catch (e: ProxyAuthOrInfraException) {
       runCatching { upstream.close() }
       activeSockets.remove(upstream)
       val err = e.message ?: "Proxy handshake/auth failed"
+      lastErrorDetail = err
       onHealthChanged(false, err)
       sendBadGateway(clientOut, err)
       null
@@ -368,6 +384,7 @@ class LocalProxyBridge(
       val err = e.message ?: "Target tunnel rejected"
       // Only penalize bridge health for proxy infrastructure/auth failures, not per-target rejections
       if (isProxyInfraFailure(e)) {
+        lastErrorDetail = err
         onHealthChanged(false, err)
       }
       sendBadGateway(clientOut, err)
