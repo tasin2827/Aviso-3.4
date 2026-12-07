@@ -1141,6 +1141,9 @@ class WebViewManager(
     val hostContainer = persistentWebContainer
     ensureAllWebViewsMountedIn(hostContainer, activeTab, uiContext)
     if (hostContainer.parent !== container) {
+      if (hostContainer.parent === activeOverlayWrapper) {
+        activeOverlayWrapper = null
+      }
       runCatching { (hostContainer.parent as? ViewGroup)?.removeView(hostContainer) }
       container.addView(
         hostContainer,

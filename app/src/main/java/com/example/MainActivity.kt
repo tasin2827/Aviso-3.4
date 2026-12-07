@@ -432,7 +432,9 @@ private fun AvisoPulseRoot(
     }
   }
 
-  if (selectedTab != MainNavTab.DASHBOARD && !state.isFullscreenWeb) {
+  if (state.isFullscreenWeb) {
+    BackHandler { viewModel.setFullscreenWeb(false) }
+  } else if (selectedTab != MainNavTab.DASHBOARD) {
     BackHandler { viewModel.selectTab(MainNavTab.DASHBOARD) }
   }
 
@@ -713,6 +715,7 @@ private fun ScreenHost(
   onRequestBatteryBypass: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
   AnimatedContent(
     targetState = selectedTab,
     transitionSpec = {
@@ -741,7 +744,12 @@ private fun ScreenHost(
             onSilenceCaptcha = viewModel::silenceCaptchaAlert,
             onResumeFromCaptcha = viewModel::resumeFromCaptcha,
             onStartEngine = onStartEngine,
-            onStopEngine = viewModel::stopEngine,
+            onStopEngine = {
+              AutomationForegroundService.stop(
+                context = context,
+                reason = "Dashboard: user confirmed Stop button",
+              )
+            },
             onRequestBatteryBypass = onRequestBatteryBypass,
             onOpenLoginWebTab = viewModel::openLiveWebTab1,
             modifier = Modifier.weight(1f).fillMaxWidth(),

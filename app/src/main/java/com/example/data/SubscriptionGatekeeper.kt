@@ -111,6 +111,7 @@ class SubscriptionGatekeeper(
       scope.launch {
         if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
           val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
+          onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.startUserSession: $reason")
           onStopEngineDueToDeviceKick?.invoke(reason)
           _gateState.update {
             it.copy(isLoading = false, isPlanActive = false, forceLogoutReason = reason)
@@ -131,6 +132,7 @@ class SubscriptionGatekeeper(
           }
           if (deviceCheckFailure is SecurityException) {
             val reason = deviceCheckFailure?.localizedMessage ?: AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
+            onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.startUserSession: $reason")
             onStopEngineDueToDeviceKick?.invoke(reason)
             _gateState.update {
               it.copy(isLoading = false, isPlanActive = false, forceLogoutReason = reason)
@@ -613,10 +615,13 @@ class SubscriptionGatekeeper(
               val serverConfirmedExpired =
                 serverSnap != null &&
                   serverSnap.exists &&
-                  (serverSnap.expiresAtMs <= 0L || trueServerNowMs >= serverSnap.expiresAtMs)
+                  (
+                    (serverSnap.expiresAtMs > 0L && trueServerNowMs >= serverSnap.expiresAtMs) ||
+                      (serverSnap.expiresAtMs <= 0L && PlanType.fromRaw(serverSnap.planType) == PlanType.NONE)
+                    )
               if (serverConfirmedExpired) {
                 onLogDiagnostic?.invoke(
-                  "[ENGINE STOP REASON] SubscriptionGatekeeper.startServiceMonitoring: verified server expiry (serverNowMs=$trueServerNowMs >= expiresAtMs=$verifiedExpiresAtMs)"
+                  "[ENGINE STOP REASON] SubscriptionGatekeeper.startServiceMonitoring: verified server expiry (serverNowMs=$trueServerNowMs, serverExpiresAtMs=${serverSnap?.expiresAtMs ?: 0L})"
                 )
                 _gateState.update {
                   it.copy(isPlanActive = false, remainingMs = 0L, expiredNoticePending = true)

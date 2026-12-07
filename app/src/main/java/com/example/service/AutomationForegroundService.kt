@@ -170,19 +170,17 @@ class AutomationForegroundService : Service() {
         postNotificationThrottled(engine.uiState.value, forceImmediate = true)
       }
       ACTION_APP_BACKGROUNDED -> {
-        if (!isExplicitStop && engine.isSessionActive()) {
+        val bgNotification = buildNotification(engine.uiState.value)
+        lastNotificationMs = System.currentTimeMillis()
+        startForegroundCompat(bgNotification)
+        if (!isExplicitStop && (engine.isSessionActive() || isServiceRunning)) {
           isServiceRunning = true
           acquireLocks()
           webViewManager.setBackgroundKeepAlive(true)
-          val bgNotification = buildNotification(engine.uiState.value)
-          lastNotificationMs = System.currentTimeMillis()
-          startForegroundCompat(bgNotification)
           attachServiceOverlay()
           startWebViewHeartbeat()
           scheduleWatchdog(this, 30_000L)
-        } else {
-          val fallbackNotification = buildNotification(engine.uiState.value)
-          startForegroundCompat(fallbackNotification)
+        } else if (isExplicitStop) {
           stopForeground(STOP_FOREGROUND_REMOVE)
           stopSelf()
           return START_NOT_STICKY
@@ -838,6 +836,7 @@ class AutomationForegroundService : Service() {
       private set
 
     fun start(context: Context) {
+      isServiceRunning = true
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_START
       }
