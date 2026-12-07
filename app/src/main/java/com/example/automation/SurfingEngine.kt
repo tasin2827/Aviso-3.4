@@ -296,13 +296,15 @@ class SurfingEngine(
             !preloaded.optBoolean("isLoginPage", false) &&
             !preloaded.optBoolean("is404", false) &&
             preloaded.optBoolean("hasViewingSitesSection", false) &&
-            (preloaded.optInt("tasksCount", 0) > 0 || preloaded.optBoolean("hasOrphanConfirm", false))
+            (preloaded.optInt("tasksCount", 0) > 0 ||
+              preloaded.optBoolean("hasOrphanConfirm", false) ||
+              preloaded.optBoolean("hasActiveTask", false))
           ) {
             preloaded
           } else {
             updateSurfLabel("SURF [1]: Inspecting aviso.bz/tasks-surf...")
             if (needsInitialNav) {
-              val initial = inspectTasksSurfJson()
+              val initial = inspectTasksSurfJson(skippedKeysThisPage.toList())
               if (initial == null || !initial.optBoolean("isTasksSurfPage", false)) {
                 val prevCommit = webViewManager.surfMainCommitSeq.value
                 val prevLoad = webViewManager.surfMainLoadSeq.value
@@ -312,7 +314,7 @@ class SurfingEngine(
               needsInitialNav = false
             }
 
-            inspectTasksSurfReady(maxWaitMs = 5_000L)
+            inspectTasksSurfReady(maxWaitMs = 6_000L, skipKeys = skippedKeysThisPage.toList())
           }
 
         if (pageInfo == null) {
@@ -329,7 +331,7 @@ class SurfingEngine(
           onLog(LogLevel.SURF_WARN, "Login required -> waiting for session on aviso.bz")
           while (!shouldStopSurf()) {
             delay(3000L)
-            val recheck = inspectTasksSurfJson()
+            val recheck = inspectTasksSurfJson(skippedKeysThisPage.toList())
             if (recheck != null && !recheck.optBoolean("isLoginPage", false)) {
               onLog(LogLevel.SURF, "Login detected -> resuming tasks-surf")
               break
@@ -356,7 +358,7 @@ class SurfingEngine(
           val prevLoad = webViewManager.surfMainLoadSeq.value
           var navRes = webViewManager.evaluateJs(2, SurfingJsScripts.NAVIGATE_SIDEBAR_TO_TASKS_SURF)
           if (navRes == "expanded_earn") {
-            delay(300L)
+            delay(250L)
             navRes = webViewManager.evaluateJs(2, SurfingJsScripts.NAVIGATE_SIDEBAR_TO_TASKS_SURF)
           }
           if (!navRes.startsWith("clicked")) {
@@ -367,16 +369,16 @@ class SurfingEngine(
           continue
         }
 
-        // Step 2: Check for any active/pending Surfing task or orphan Confirm BEFORE clicking a new task
-        val activeTaskCheckRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
-        val activeTaskCheck = runCatching { JSONObject(activeTaskCheckRaw) }.getOrNull()
+        // Step 2: Single-pass Active Task / Orphan Confirm Gate (uses already-scanned pageInfo — zero duplicate JS round-trip)
         val hasActiveInProgress =
           pageInfo.optBoolean("hasOrphanConfirm", false) ||
-            activeTaskCheck?.optBoolean("inProgress", false) == true ||
-            activeTaskCheck?.optBoolean("hasConfirm", false) == true
+            pageInfo.optBoolean("hasActiveTask", false)
         if (hasActiveInProgress) {
-          val activeRowHint = activeTaskCheck?.optString("activeRowId", "").orEmpty()
-          val (finished, postInfo) = waitForActiveSurfTaskToFinishAndConfirm(activeRowHint)
+          val activeRowHint =
+            pageInfo.optString("confirmRowId", "").ifBlank {
+              pageInfo.optString("activeRowId", "")
+            }
+          val (finished, postInfo) = waitForActiveSurfTaskToFinishAndConfirm(activeRowHint, preCheckedInfo = pageInfo)
           cachedPostReloadInfo = postInfo
           if (finished) {
             resetFailureTracking()
@@ -586,10 +588,10 @@ class SurfingEngine(
         webViewManager.surfViewerUrl.value.startsWith("http", ignoreCase = true)
 
     try {
-      // Wait up to ~3.8 seconds for surfViewerWebView to actually receive the opened target URL BEFORE starting countdown
+      // Wait up to ~3.8 seconds (160ms early-exit) for surfViewerWebView to actually receive the opened target URL BEFORE starting countdown
       val inlineScript = AvisoJsScripts.clickSurfInlineStartJs(activeRowId)
       var clickedInline = false
-      for (w in 0 until 32) {
+      for (w in 0 until 24) {
         if (shouldStopSurf()) return false to null
         if (hasSurfViewerLoadedTarget()) break
         if (w == 0 || w == 1 || w == 2 || w == 4 || w == 7) {
@@ -601,7 +603,7 @@ class SurfingEngine(
             }
           }
         }
-        delay(120L)
+        delay(160L)
       }
 
       // Guard against duplicate clicks: if Surf Viewer window already opened or task is active in Surf Main, NEVER click another row
@@ -609,10 +611,10 @@ class SurfingEngine(
       if (!hasSurfViewerLoadedTarget()) {
         if (hasSurfWindowOpened()) {
           onLog(LogLevel.SURF, "Surf Viewer popup opened -> waiting for target URL to load")
-          for (w in 0 until 28) {
+          for (w in 0 until 24) {
             if (shouldStopSurf()) return false to null
             if (hasSurfViewerLoadedTarget()) break
-            delay(150L)
+            delay(160L)
           }
         }
       }
@@ -630,7 +632,7 @@ class SurfingEngine(
             for (w in 0 until 16) {
               if (shouldStopSurf()) return false to null
               if (hasSurfViewerLoadedTarget()) break
-              delay(150L)
+              delay(160L)
             }
           }
           if (!hasSurfViewerLoadedTarget()) {
@@ -638,7 +640,7 @@ class SurfingEngine(
             onLog(LogLevel.SURF, "Task '$titleText' already in progress on tasks-surf -> waiting completion")
           }
         } else if (!hasSurfWindowOpened()) {
-          onLog(LogLevel.SURF_WARN, "Surf Viewer did not open within 5s -> recovering proxy & retrying same row")
+          onLog(LogLevel.SURF_WARN, "Surf Viewer did not open within 4s -> recovering proxy & retrying same row")
           webViewManager.prepareViewerForNextTask(isSurf = true)
           val inlineRes = webViewManager.evaluateJs(2, inlineScript)
           if (inlineRes.startsWith("clicked:") || inlineRes == "already_clicked") {
@@ -671,7 +673,7 @@ class SurfingEngine(
                     webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_TASK_ONCE).startsWith("clicked")
                 }
               if (retryClicked) {
-                delay(250L)
+                delay(200L)
                 val postRetryInline = webViewManager.evaluateJs(2, inlineScript)
                 if (postRetryInline.startsWith("clicked:")) {
                   onLog(LogLevel.SURF, "Clicked inline start after retry ($postRetryInline)")
@@ -679,10 +681,10 @@ class SurfingEngine(
               }
             }
           }
-          for (w in 0 until 20) {
+          for (w in 0 until 18) {
             if (shouldStopSurf()) return false to null
             if (hasSurfViewerLoadedTarget()) break
-            delay(150L)
+            delay(160L)
           }
         }
       }
@@ -732,13 +734,13 @@ class SurfingEngine(
         }
       }
 
-      // Step 6: Return to Surf Main cleanly and poll up to 20s until Confirm Viewing is visibly rendered & ENABLED, then click ONCE
+      // Step 6: Return to Surf Main cleanly and poll fast (160ms) until Confirm Viewing is visibly rendered & ENABLED, then click ONCE
       webViewManager.returnFromViewerToMain(isSurf = true)
       updateSurfLabel("SURF: Waiting for Подтвердить просмотр...")
       val prevBalance = balanceProvider()
       var confirmed = false
       val locateConfirmScript = AvisoJsScripts.locateSurfConfirmJs(activeRowId)
-      for (i in 0 until 110) {
+      for (i in 0 until 125) {
         if (shouldStopSurf()) break
         checkAndPauseIfCaptcha()
         if (shouldStopSurf()) break
@@ -754,7 +756,9 @@ class SurfingEngine(
           val tapped = if (!inFrame) webViewManager.performNativeTap(2, cx, cy, vw, vh) else false
           var clickedOk = tapped
           var clickedText = locConfirmJson.optString("text", "Подтвердить просмотр")
-          if (!tapped) {
+          if (tapped) {
+            webViewManager.evaluateJs(2, AvisoJsScripts.MARK_LOCKED_SURF_CONFIRM_CLICKED, timeoutMs = 600L)
+          } else {
             val jsClickRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_CONFIRM_ONCE)
             val jsClickJson = runCatching { JSONObject(jsClickRaw) }.getOrNull()
             clickedOk = jsClickJson?.optBoolean("clicked", false) == true
@@ -768,7 +772,7 @@ class SurfingEngine(
             break
           }
         }
-        delay(180L)
+        delay(160L)
       }
 
       var postReloadInfo: JSONObject? = null
@@ -826,27 +830,30 @@ class SurfingEngine(
     }
   }
 
-  private suspend fun waitForActiveSurfTaskToFinishAndConfirm(activeRowHint: String): Pair<Boolean, JSONObject?> {
+  private suspend fun waitForActiveSurfTaskToFinishAndConfirm(
+    activeRowHint: String,
+    preCheckedInfo: JSONObject? = null,
+  ): Pair<Boolean, JSONObject?> {
     updateSurfLabel("SURF: Finishing active task before next...")
     onLog(LogLevel.SURF, "Active Surfing task in progress -> waiting to finish & confirm before next task")
     val prevBalance = balanceProvider()
     val locateConfirmScript = AvisoJsScripts.locateSurfConfirmJs(activeRowHint)
 
-    val preCheckRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
-    val preCheck = runCatching { JSONObject(preCheckRaw) }.getOrNull()
-    if (preCheck?.optBoolean("isInlineStart", false) == true) {
+    val preInline = preCheckedInfo?.optBoolean("activeIsInlineStart", false) == true
+    val preConfirm = preCheckedInfo?.optBoolean("hasOrphanConfirm", false) == true
+    if (preInline) {
       val inlineRes = webViewManager.evaluateJs(2, AvisoJsScripts.clickSurfInlineStartJs(activeRowHint))
       if (inlineRes.startsWith("clicked:")) {
         onLog(LogLevel.SURF, "Started pending inline Surf task ($inlineRes)")
-        delay(450L)
+        delay(300L)
       }
     }
-    if (preCheck?.optBoolean("hasConfirm", false) != true) {
+    if (!preConfirm) {
       webViewManager.setSurfMainTabFocused(false)
     }
 
     var nonBusyStreak = 0
-    for (poll in 0 until 240) {
+    for (poll in 0 until 450) {
       if (shouldStopSurf()) {
         webViewManager.returnFromViewerToMain(isSurf = true)
         return false to null
@@ -856,14 +863,8 @@ class SurfingEngine(
         webViewManager.returnFromViewerToMain(isSurf = true)
         return false to null
       }
-      if (poll % 20 == 0) {
+      if (poll % 25 == 0) {
         webViewManager.resumeTimersOnly()
-      }
-
-      val checkRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
-      val checkJson = runCatching { JSONObject(checkRaw) }.getOrNull()
-      if (checkJson?.optBoolean("hasConfirm", false) == true) {
-        webViewManager.setSurfMainTabFocused(true)
       }
 
       val locRaw = webViewManager.evaluateJs(2, locateConfirmScript)
@@ -879,7 +880,9 @@ class SurfingEngine(
         val vh = locJson.optDouble("vh", 0.0).toFloat()
         val tapped = if (!inFrame) webViewManager.performNativeTap(2, cx, cy, vw, vh) else false
         var clickedOk = tapped
-        if (!tapped) {
+        if (tapped) {
+          webViewManager.evaluateJs(2, AvisoJsScripts.MARK_LOCKED_SURF_CONFIRM_CLICKED, timeoutMs = 600L)
+        } else {
           val jsClickRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_CONFIRM_ONCE)
           val jsClickJson = runCatching { JSONObject(jsClickRaw) }.getOrNull()
           clickedOk = jsClickJson?.optBoolean("clicked", false) == true
@@ -900,19 +903,26 @@ class SurfingEngine(
         }
       }
 
-      val stillBusy =
-        checkJson?.optBoolean("inProgress", false) == true ||
-          checkJson?.optBoolean("hasConfirm", false) == true
-      if (!stillBusy) {
-        nonBusyStreak++
-        if (nonBusyStreak >= 2) {
-          webViewManager.returnFromViewerToMain(isSurf = true)
-          return false to null
+      if (poll % 3 == 0) {
+        val checkRaw = webViewManager.evaluateJs(2, AvisoJsScripts.CHECK_SURF_ACTIVE_TASK_IN_PROGRESS)
+        val checkJson = runCatching { JSONObject(checkRaw) }.getOrNull()
+        if (checkJson?.optBoolean("hasConfirm", false) == true) {
+          webViewManager.setSurfMainTabFocused(true)
         }
-      } else {
-        nonBusyStreak = 0
+        val stillBusy =
+          checkJson?.optBoolean("inProgress", false) == true ||
+            checkJson?.optBoolean("hasConfirm", false) == true
+        if (!stillBusy) {
+          nonBusyStreak++
+          if (nonBusyStreak >= 2) {
+            webViewManager.returnFromViewerToMain(isSurf = true)
+            return false to null
+          }
+        } else {
+          nonBusyStreak = 0
+        }
       }
-      delay(350L)
+      delay(180L)
     }
 
     webViewManager.returnFromViewerToMain(isSurf = true)
@@ -928,24 +938,18 @@ class SurfingEngine(
   }
 
   private suspend fun awaitSurfConfirmAjaxSettled(locateConfirmScript: String) {
-    delay(220L)
-    var retried = false
-    for (step in 0 until 4) {
-      if (shouldStopSurf()) return
-      val stillRaw = webViewManager.evaluateJs(2, locateConfirmScript, timeoutMs = 900L)
+    val startedAt = SystemClock.elapsedRealtime()
+    while (!shouldStopSurf() && (SystemClock.elapsedRealtime() - startedAt) < 1_500L) {
+      delay(160L)
+      val stillRaw = webViewManager.evaluateJs(2, locateConfirmScript, timeoutMs = 800L)
       val stillJson = runCatching { JSONObject(stillRaw) }.getOrNull()
       val stillActive =
         stillJson?.optBoolean("found", false) == true &&
           stillJson.optBoolean("enabled", false)
       if (!stillActive) {
-        delay(100L)
+        delay(200L)
         return
       }
-      if (!retried && step >= 1) {
-        retried = true
-        webViewManager.evaluateJs(2, AvisoJsScripts.CLICK_LOCKED_SURF_CONFIRM_ONCE)
-      }
-      delay(220L)
     }
   }
 
@@ -971,7 +975,7 @@ class SurfingEngine(
         maxWaitMs = 2_000L,
       )
     } else {
-      delay(500L)
+      delay(200L)
     }
     var latest: JSONObject? = null
     for (i in 0 until 16) {
@@ -988,7 +992,9 @@ class SurfingEngine(
             !isLogin &&
             !is404 &&
             info.optBoolean("hasViewingSitesSection", false) &&
-            (info.optInt("tasksCount", 0) > 0 || info.optBoolean("hasOrphanConfirm", false))
+            (info.optInt("tasksCount", 0) > 0 ||
+              info.optBoolean("hasOrphanConfirm", false) ||
+              info.optBoolean("hasActiveTask", false))
         if (hasSurfRowsInDom) {
           return info
         }
@@ -1004,7 +1010,7 @@ class SurfingEngine(
           }
         }
       }
-      delay(120L)
+      delay(160L)
     }
     return latest
   }
@@ -1071,12 +1077,15 @@ class SurfingEngine(
     }
   }
 
-  private suspend fun inspectTasksSurfReady(maxWaitMs: Long = 5_000L): JSONObject? {
+  private suspend fun inspectTasksSurfReady(
+    maxWaitMs: Long = 6_000L,
+    skipKeys: List<String> = emptyList(),
+  ): JSONObject? {
     val deadline = System.currentTimeMillis() + maxWaitMs
     var latest: JSONObject? = null
     var emptyReadyPolls = 0
     while (System.currentTimeMillis() <= deadline && !shouldStopSurf()) {
-      val info = inspectTasksSurfJson()
+      val info = inspectTasksSurfJson(skipKeys)
       if (info != null) {
         latest = info
         val readyState = info.optString("readyState", "complete")
@@ -1086,11 +1095,12 @@ class SurfingEngine(
         val isTasksSurf = info.optBoolean("isTasksSurfPage", false)
         val hasViewing = info.optBoolean("hasViewingSitesSection", false)
         val hasOrphan = info.optBoolean("hasOrphanConfirm", false)
+        val hasActive = info.optBoolean("hasActiveTask", false)
         val count = info.optInt("tasksCount", 0)
-        if (isTasksSurf && !isLogin && !is404 && hasViewing && (hasOrphan || count > 0)) {
+        if (isTasksSurf && !isLogin && !is404 && hasViewing && (hasOrphan || hasActive || count > 0)) {
           return info
         }
-        if (ready && (isLogin || is404 || !isTasksSurf || hasOrphan || count > 0)) {
+        if (ready && (isLogin || is404 || !isTasksSurf || hasOrphan || hasActive || count > 0)) {
           return info
         }
         if (ready && isTasksSurf) {
@@ -1105,14 +1115,14 @@ class SurfingEngine(
           emptyReadyPolls = 0
         }
       }
-      if (System.currentTimeMillis() + 140L > deadline) break
-      delay(140L)
+      if (System.currentTimeMillis() + 180L > deadline) break
+      delay(180L)
     }
     return latest
   }
 
-  private suspend fun inspectTasksSurfJson(): JSONObject? {
-    val raw = webViewManager.evaluateJs(2, SurfingJsScripts.INSPECT_TASKS_SURF_PAGE, timeoutMs = 5_000L)
+  private suspend fun inspectTasksSurfJson(skipKeys: List<String> = emptyList()): JSONObject? {
+    val raw = webViewManager.evaluateJs(2, AvisoJsScripts.scanSurfCombinedJs(skipKeys), timeoutMs = 5_000L)
     if (raw.isBlank()) return null
     return runCatching { JSONObject(raw) }.getOrNull()
   }

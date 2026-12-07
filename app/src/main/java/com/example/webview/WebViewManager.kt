@@ -1661,7 +1661,8 @@ class WebViewManager(
             try {
               window.dispatchEvent(new Event('focus'));
               window.dispatchEvent(new Event('pageshow'));
-              document.dispatchEvent(new Event('visibilitychange'));
+              document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+              document.dispatchEvent(new Event('webkitvisibilitychange', { bubbles: true }));
             } catch (_) {}
           } catch (_) {}
         })();
@@ -1678,7 +1679,8 @@ class WebViewManager(
             try { document.hasFocus = function() { return false; }; } catch (_) {}
             try {
               window.dispatchEvent(new Event('blur'));
-              document.dispatchEvent(new Event('visibilitychange'));
+              document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+              document.dispatchEvent(new Event('webkitvisibilitychange', { bubbles: true }));
             } catch (_) {}
           } catch (_) {}
         })();
@@ -1691,6 +1693,10 @@ class WebViewManager(
         }
       } else if (wv.hasFocus()) {
         wv.clearFocus()
+      }
+      runCatching {
+        wv.onResume()
+        wv.resumeTimers()
       }
       wv.evaluateJavascript(js, null)
     }
@@ -1713,7 +1719,8 @@ class WebViewManager(
             try {
               window.dispatchEvent(new Event('focus'));
               window.dispatchEvent(new Event('pageshow'));
-              document.dispatchEvent(new Event('visibilitychange'));
+              document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+              document.dispatchEvent(new Event('webkitvisibilitychange', { bubbles: true }));
             } catch (_) {}
           } catch (_) {}
         })();
@@ -1730,7 +1737,8 @@ class WebViewManager(
             try { document.hasFocus = function() { return false; }; } catch (_) {}
             try {
               window.dispatchEvent(new Event('blur'));
-              document.dispatchEvent(new Event('visibilitychange'));
+              document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+              document.dispatchEvent(new Event('webkitvisibilitychange', { bubbles: true }));
             } catch (_) {}
           } catch (_) {}
         })();
@@ -1743,6 +1751,10 @@ class WebViewManager(
         }
       } else if (wv.hasFocus()) {
         wv.clearFocus()
+      }
+      runCatching {
+        wv.onResume()
+        wv.resumeTimers()
       }
       wv.evaluateJavascript(js, null)
     }
