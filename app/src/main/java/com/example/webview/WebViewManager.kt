@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -173,6 +174,12 @@ class WebViewManager(
 
   private val _surfMainLoadSeq = MutableStateFlow(0L)
   val surfMainLoadSeq: StateFlow<Long> = _surfMainLoadSeq.asStateFlow()
+
+  private val _mainCommitSeq = MutableStateFlow(0L)
+  val mainCommitSeq: StateFlow<Long> = _mainCommitSeq.asStateFlow()
+
+  private val _surfMainCommitSeq = MutableStateFlow(0L)
+  val surfMainCommitSeq: StateFlow<Long> = _surfMainCommitSeq.asStateFlow()
 
   fun setActiveLiveWebTab(tabIndex: Int) {
     val safeTab = tabIndex.coerceIn(0, 3)
@@ -406,7 +413,7 @@ class WebViewManager(
       displayZoomControls = false
       setSupportZoom(true)
       mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-      cacheMode = if (isMain && !isSurf) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+      cacheMode = WebSettings.LOAD_DEFAULT
       userAgentString = currentUaMode.userAgent
     }
 
@@ -509,6 +516,21 @@ class WebViewManager(
             if (safeUrl != "about:blank" && safeUrl.isNotBlank()) {
               _surfViewerOpenedTimestamp.value = System.currentTimeMillis()
             }
+          }
+        }
+      }
+
+      override fun onPageCommitVisible(view: WebView?, url: String?) {
+        super.onPageCommitVisible(view, url)
+        val safeUrl = url.orEmpty()
+        when {
+          !isSurf && isMain -> {
+            if (safeUrl.isNotBlank()) _mainUrl.value = safeUrl
+            _mainCommitSeq.value = _mainCommitSeq.value + 1L
+          }
+          isSurf && isMain -> {
+            if (safeUrl.isNotBlank()) _surfMainUrl.value = safeUrl
+            _surfMainCommitSeq.value = _surfMainCommitSeq.value + 1L
           }
         }
       }
@@ -1730,6 +1752,23 @@ class WebViewManager(
     val seqFlow = if (tabIndex == 2) _surfMainLoadSeq else _mainLoadSeq
     return withTimeoutOrNull(maxWaitMs) {
       seqFlow.first { it > prevSeq }
+      true
+    } ?: false
+  }
+
+  suspend fun awaitReloadCommittedOrFinished(
+    tabIndex: Int,
+    prevCommitSeq: Long,
+    prevFinishSeq: Long,
+    maxWaitMs: Long = 2_500L,
+  ): Boolean {
+    val commitFlow = if (tabIndex == 2) _surfMainCommitSeq else _mainCommitSeq
+    val finishFlow = if (tabIndex == 2) _surfMainLoadSeq else _mainLoadSeq
+    if (commitFlow.value > prevCommitSeq || finishFlow.value > prevFinishSeq) return true
+    return withTimeoutOrNull(maxWaitMs) {
+      combine(commitFlow, finishFlow) { c, f ->
+        c > prevCommitSeq || f > prevFinishSeq
+      }.first { it }
       true
     } ?: false
   }

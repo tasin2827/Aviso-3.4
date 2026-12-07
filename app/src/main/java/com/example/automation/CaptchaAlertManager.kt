@@ -352,7 +352,8 @@ class CaptchaAlertManager(
 
             var body = doc.body;
             if (body) {
-              var bodyTxt = (body.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+              var rawLen = (body.textContent || '').length;
+              var bodyTxt = (rawLen > 0 && rawLen < 6000) ? (body.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase() : '';
               if (bodyTxt.length > 0 && bodyTxt.length < 3500) {
                 if (
                   bodyTxt.indexOf('verify you are human') >= 0 ||

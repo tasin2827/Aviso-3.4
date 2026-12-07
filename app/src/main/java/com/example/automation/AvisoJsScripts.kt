@@ -154,6 +154,10 @@ object AvisoJsScripts {
           var otherTabActive = false;
           for (var tl = 0; tl < tabLinks.length; tl++) {
             var tel = tabLinks[tl];
+            var ttRaw = (tel.textContent || '');
+            if (!ttRaw || ttRaw.length > 32) continue;
+            var ttFast = ttRaw.replace(/\s+/g, ' ').trim().toLowerCase();
+            if (ttFast !== 'все' && ttFast !== 'all' && ttFast !== 'подписки' && ttFast !== 'лайки' && ttFast !== 'дорогие' && ttFast !== 'subscriptions' && ttFast !== 'likes' && ttFast !== 'expensive') continue;
             var tr = tel.getBoundingClientRect();
             if (tr.width <= 0 || tr.height <= 0 || tr.height > 60) continue;
             var tt = (tel.innerText || tel.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -246,6 +250,10 @@ object AvisoJsScripts {
         var allContainers = document.querySelectorAll('tr, div');
         for (var r = 0; r < allContainers.length; r++) {
           var row = allContainers[r];
+          var rawRow = row.textContent || '';
+          if (rawRow.length < 10 || rawRow.length > 650) continue;
+          var rawRowLow = rawRow.toLowerCase();
+          if (rawRowLow.indexOf('просмотр видеоролика') < 0 && rawRowLow.indexOf('watch the video') < 0 && rawRowLow.indexOf('поставить лайк') < 0 && rawRowLow.indexOf('like it') < 0 && rawRowLow.indexOf('put like') < 0) continue;
           if (isExcludedRow(row)) continue;
           var rText = (row.innerText || '').trim();
           if (!rText || rText.length > 420) continue;
@@ -628,6 +636,10 @@ object AvisoJsScripts {
         var all = document.querySelectorAll('button, a, input[type="button"], input[type="submit"], [role="button"], span, div');
         for (var i = 0; i < all.length; i++) {
           var el = all[i];
+          var rawEl = (el.textContent || el.value || '');
+          if (!rawEl || rawEl.length > 120) continue;
+          var rawElLow = rawEl.toLowerCase();
+          if (rawElLow.indexOf('подтвердить') < 0 && rawElLow.indexOf('confirm') < 0 && rawElLow.indexOf('продолжить') < 0 && rawElLow.indexOf('continue') < 0) continue;
           if (!isVis(el)) continue;
           var t = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
           if (!t || t.length > 90) continue;
@@ -662,6 +674,23 @@ object AvisoJsScripts {
         var containers = document.querySelectorAll('tr, div');
         for (var r = 0; r < containers.length; r++) {
           var cRow = containers[r];
+          var rawCRow = cRow.textContent || '';
+          if (rawCRow.length < 4 || rawCRow.length > 650) continue;
+          var rawCRowLow = rawCRow.toLowerCase();
+          if (
+            rawCRowLow.indexOf('осталось') < 0 &&
+            rawCRowLow.indexOf('left:') < 0 &&
+            rawCRowLow.indexOf('подождите') < 0 &&
+            rawCRowLow.indexOf('please wait') < 0 &&
+            rawCRowLow.indexOf('задание не завершено') < 0 &&
+            rawCRowLow.indexOf('проверка') < 0 &&
+            rawCRowLow.indexOf('выполняется') < 0 &&
+            rawCRowLow.indexOf('приступить к выполнению') < 0 &&
+            rawCRowLow.indexOf('начать выполнение') < 0 &&
+            rawCRowLow.indexOf('отказаться') < 0 &&
+            rawCRowLow.indexOf('refuse') < 0 &&
+            !/\d{1,2}:\d{2}/.test(rawCRowLow)
+          ) continue;
           if (!isVis(cRow)) continue;
           var rText = (cRow.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
           if (!rText || rText.length > 400) continue;
@@ -1011,6 +1040,10 @@ object AvisoJsScripts {
         var allContainers = document.querySelectorAll('tr, div');
         for (var r = 0; r < allContainers.length; r++) {
           var row = allContainers[r];
+          var rawRow = row.textContent || '';
+          if (rawRow.length < 10 || rawRow.length > 650) continue;
+          var rawRowLow = rawRow.toLowerCase();
+          if (rawRowLow.indexOf('просмотр видеоролика') < 0 && rawRowLow.indexOf('watch the video') < 0) continue;
           if (isExcludedRow(row)) continue;
           var rText = (row.innerText || '').trim();
           if (!rText || rText.length > 420) continue;
@@ -1168,6 +1201,8 @@ object AvisoJsScripts {
             var needle = needles[n];
             for (var i = 0; i < all.length; i++) {
               var el = all[i];
+              var rawEl = (el.textContent || '');
+              if (!rawEl || rawEl.length > 80 || rawEl.toLowerCase().indexOf(needle) < 0) continue;
               var st = window.getComputedStyle(el);
               if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) continue;
               var rect = el.getBoundingClientRect();
@@ -1632,6 +1667,11 @@ object AvisoJsScripts {
         for (var r = 0; r < allContainers.length; r++) {
           var row = allContainers[r];
           if (!row) continue;
+          var rawRow = row.textContent || '';
+          if (rawRow.length < 10 || rawRow.length > 650) continue;
+          var rawRowLow = rawRow.toLowerCase();
+          if (rawRowLow.indexOf('просмотр сайта') < 0 && rawRowLow.indexOf('view website') < 0 && rawRowLow.indexOf('view site') < 0 && rawRowLow.indexOf('view the site') < 0) continue;
+          if (!timerRegex.test(rawRow)) continue;
           if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, [class*="static"], [id*="static"], [class*="banner"], [id*="banner"], [class*="promo"], [class*="honor"], .msg-box, [id*="message"]')) continue;
           var st = window.getComputedStyle(row);
           if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0)) continue;
@@ -1834,10 +1874,11 @@ object AvisoJsScripts {
         }
         function scanDocForSkip(doc, offsetX, offsetY) {
           if (!doc) return { clicked: false, adShowing: false, centerX: 0, centerY: 0, vw: 0, vh: 0 };
-          var bodyTxt = (doc.body && doc.body.innerText) ? doc.body.innerText.toLowerCase() : '';
-          var adShowing = !!doc.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytp-ad-preview-container, ytm-ad-slot-renderer') ||
-                          bodyTxt.indexOf('sponsored') >= 0 ||
-                          bodyTxt.indexOf('реклама') >= 0;
+          var playerEl = doc.querySelector('#movie_player, .html5-video-player, ytm-player');
+          var playerTxt = playerEl ? (playerEl.textContent || '').toLowerCase() : '';
+          var adShowing = !!doc.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytp-ad-preview-container, ytm-ad-slot-renderer, .ytp-ad-text') ||
+                          playerTxt.indexOf('sponsored') >= 0 ||
+                          playerTxt.indexOf('реклама') >= 0;
           var selectors = [
             '.ytp-skip-ad-button',
             '.ytp-ad-skip-button',
@@ -2015,6 +2056,10 @@ object AvisoJsScripts {
         var allContainers = document.querySelectorAll('tr, div');
         for (var r = 0; r < allContainers.length; r++) {
           var row = allContainers[r];
+          var rawRow = row.textContent || '';
+          if (rawRow.length < 10 || rawRow.length > 650) continue;
+          var rawRowLow = rawRow.toLowerCase();
+          if (rawRowLow.indexOf('поставить лайк') < 0 && rawRowLow.indexOf('like it') < 0 && rawRowLow.indexOf('put like') < 0) continue;
           if (isExcludedRow(row)) continue;
           var rText = (row.innerText || '').trim();
           if (!rText || rText.length > 420) continue;
@@ -2147,6 +2192,8 @@ object AvisoJsScripts {
           var bestLen = 9999;
           for (var i = 0; i < all.length; i++) {
             var el = all[i];
+            var rawEl = (el.textContent || el.value || '');
+            if (!rawEl || rawEl.length > 90 || rawEl.toLowerCase().indexOf(needle) < 0) continue;
             var style = window.getComputedStyle(el);
             if (style && (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0)) continue;
             var rect = el.getBoundingClientRect();
@@ -2430,6 +2477,8 @@ object AvisoJsScripts {
               var bestScore = -1;
               for (var i = 0; i < all.length; i++) {
                 var el = all[i];
+                var rawEl = (el.textContent || el.value || '');
+                if (!rawEl || rawEl.length > 120 || rawEl.toLowerCase().indexOf(needle) < 0) continue;
                 if (!isVis(el)) continue;
                 var txt = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (!txt || txt.length > 90 || txt.indexOf(needle) < 0) continue;
@@ -2518,11 +2567,13 @@ object AvisoJsScripts {
       var els = document.querySelectorAll('h1, h2, h3, h4, div, span, td, th, p, b, strong');
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
-        if (el.querySelector('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"]')) continue;
-        if (el.closest && el.closest('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"], table.work-serf')) continue;
-        var raw = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        var rawFast = el.textContent || '';
+        if (!rawFast || rawFast.length > 72) continue;
+        var raw = rawFast.replace(/\s+/g, ' ').trim().toLowerCase();
         if (!raw || raw.length > 56) continue;
         if (raw.indexOf('просмотр сайтов') < 0 && raw.indexOf('browsing websites') < 0) continue;
+        if (el.querySelector('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"]')) continue;
+        if (el.closest && el.closest('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"], table.work-serf')) continue;
         if (!isVis(el)) continue;
         var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
         if (txt === 'просмотр сайтов' || txt.indexOf('просмотр сайтов') === 0 || txt === 'browsing websites' || txt.indexOf('browsing websites') === 0) {
@@ -2538,16 +2589,23 @@ object AvisoJsScripts {
       var earliest = null;
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
+        var rawFast = el.textContent || '';
+        if (!rawFast || rawFast.length > 72) continue;
+        var raw = rawFast.replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!raw || raw.length > 56) continue;
+        var rawHit = false;
+        for (var rp = 0; rp < stopPrefixes.length; rp++) {
+          if (raw.indexOf(stopPrefixes[rp]) === 0) { rawHit = true; break; }
+        }
+        if (!rawHit) continue;
         if (!isAfterEl(viewingAnchor, el)) continue;
         if (el.querySelector('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"]')) continue;
         if (el.closest && el.closest('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"], table.work-serf, .sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board')) continue;
         var parentRow = el.closest ? el.closest('tr, div') : null;
         if (parentRow && parentRow !== el) {
-          var pLow = (parentRow.innerText || '').toLowerCase();
-          if (pLow.length <= 420 && (pLow.indexOf('просмотр сайта') >= 0 || pLow.indexOf('view website') >= 0 || pLow.indexOf('view site') >= 0 || pLow.indexOf('view the site') >= 0)) continue;
+          var pLow = (parentRow.textContent || '').toLowerCase();
+          if (pLow.length <= 550 && (pLow.indexOf('просмотр сайта') >= 0 || pLow.indexOf('view website') >= 0 || pLow.indexOf('view site') >= 0 || pLow.indexOf('view the site') >= 0)) continue;
         }
-        var raw = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        if (!raw || raw.length > 56) continue;
         if (!isVis(el)) continue;
         var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
         var matched = false;
@@ -2574,6 +2632,11 @@ object AvisoJsScripts {
       for (var r = 0; r < rows.length; r++) {
         var row = rows[r];
         if (!row) continue;
+        var rawFast = row.textContent || '';
+        if (rawFast.length < 10 || rawFast.length > 650) continue;
+        var rawLow = rawFast.toLowerCase();
+        if (rawLow.indexOf('просмотр сайта') < 0 && rawLow.indexOf('view website') < 0 && rawLow.indexOf('view site') < 0 && rawLow.indexOf('view the site') < 0) continue;
+        if (!timerRegex.test(rawFast)) continue;
         if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, [class*="static"], [id*="static"], [class*="banner"], [id*="banner"], [class*="promo"], [class*="honor"], .msg-box, [id*="message"]')) continue;
         if (viewingAnchor && !isInViewingSection(row, viewingAnchor, stopAnchor)) continue;
         if (!isVis(row)) continue;
@@ -2675,6 +2738,10 @@ object AvisoJsScripts {
           var els = root.querySelectorAll('button, a, input[type="button"], input[type="submit"], [role="button"], span, div');
           for (var i = 0; i < els.length; i++) {
             var el = els[i];
+            var rawEl = (el.textContent || el.value || '');
+            if (!rawEl || rawEl.length > 120) continue;
+            var rawElLow = rawEl.toLowerCase();
+            if (rawElLow.indexOf('подтвердить просмотр') < 0 && rawElLow.indexOf('confirm viewing') < 0) continue;
             if (restrictToViewing && viewingAnchor && !isInViewingSection(el, viewingAnchor, stopAnchor)) continue;
             if (!isVis(el)) continue;
             var t = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -2877,6 +2944,8 @@ object AvisoJsScripts {
             var needle = needles[n];
             for (var i = 0; i < all.length; i++) {
               var el = all[i];
+              var rawEl = (el.textContent || el.value || '');
+              if (!rawEl || rawEl.length > 80 || rawEl.toLowerCase().indexOf(needle) < 0) continue;
               if (restrictToViewing && viewingAnchor && !isInViewingSection(el, viewingAnchor, stopAnchor)) continue;
               if (!isEnabledVis(el)) continue;
               var t = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -2952,6 +3021,10 @@ object AvisoJsScripts {
             var bestScore = -1;
             for (var i = 0; i < all.length; i++) {
               var cand = all[i];
+              var rawCand = (cand.textContent || cand.value || '');
+              if (!rawCand || rawCand.length > 130) continue;
+              var rawCandLow = rawCand.toLowerCase();
+              if (rawCandLow.indexOf('подтвердить просмотр') < 0 && rawCandLow.indexOf('confirm viewing') < 0) continue;
               if (restrictToViewing && viewingAnchor && !isInViewingSection(cand, viewingAnchor, stopAnchor)) continue;
               if (!isEnabledVis(cand)) continue;
               var t = (cand.innerText || cand.textContent || cand.value || '').replace(/\s+/g, ' ').trim().toLowerCase();

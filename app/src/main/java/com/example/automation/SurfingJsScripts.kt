@@ -23,11 +23,13 @@ object SurfingJsScripts {
       var els = document.querySelectorAll('h1, h2, h3, h4, div, span, td, th, p, b, strong');
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
-        if (el.querySelector('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"]')) continue;
-        if (el.closest && el.closest('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"], table.work-serf')) continue;
-        var raw = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        var rawFast = el.textContent || '';
+        if (!rawFast || rawFast.length > 72) continue;
+        var raw = rawFast.replace(/\s+/g, ' ').trim().toLowerCase();
         if (!raw || raw.length > 56) continue;
         if (raw.indexOf('просмотр сайтов') < 0 && raw.indexOf('browsing websites') < 0) continue;
+        if (el.querySelector('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"]')) continue;
+        if (el.closest && el.closest('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"], table.work-serf')) continue;
         if (!isVisible(el)) continue;
         var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
         if (
@@ -61,16 +63,23 @@ object SurfingJsScripts {
       var earliest = null;
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
+        var rawFast = el.textContent || '';
+        if (!rawFast || rawFast.length > 72) continue;
+        var raw = rawFast.replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!raw || raw.length > 56) continue;
+        var rawHit = false;
+        for (var rp = 0; rp < stopPrefixes.length; rp++) {
+          if (raw.indexOf(stopPrefixes[rp]) === 0) { rawHit = true; break; }
+        }
+        if (!rawHit) continue;
         if (!isAfterEl(viewingAnchor, el)) continue;
         if (el.querySelector('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"]')) continue;
         if (el.closest && el.closest('[id^="ads_"], [id^="ads-"], [id^="serf_"], [id^="start-serf"], table.work-serf, .sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board')) continue;
         var parentRow = el.closest ? el.closest('tr, div') : null;
         if (parentRow && parentRow !== el) {
-          var pLow = (parentRow.innerText || '').toLowerCase();
-          if (pLow.length <= 420 && (pLow.indexOf('просмотр сайта') >= 0 || pLow.indexOf('view website') >= 0 || pLow.indexOf('view site') >= 0 || pLow.indexOf('view the site') >= 0)) continue;
+          var pFast = (parentRow.textContent || '').toLowerCase();
+          if (pFast.length <= 550 && (pFast.indexOf('просмотр сайта') >= 0 || pFast.indexOf('view website') >= 0 || pFast.indexOf('view site') >= 0 || pFast.indexOf('view the site') >= 0)) continue;
         }
-        var raw = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        if (!raw || raw.length > 56) continue;
         if (!isVisible(el)) continue;
         var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
         var matched = false;
@@ -106,6 +115,11 @@ object SurfingJsScripts {
       for (var r = 0; r < rows.length; r++) {
         var row = rows[r];
         if (!row) continue;
+        var rawFast = row.textContent || '';
+        if (rawFast.length < 10 || rawFast.length > 650) continue;
+        var rawLow = rawFast.toLowerCase();
+        if (rawLow.indexOf('просмотр сайта') < 0 && rawLow.indexOf('view website') < 0 && rawLow.indexOf('view site') < 0 && rawLow.indexOf('view the site') < 0) continue;
+        if (!timerRegex.test(rawFast)) continue;
         if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, [class*="static"], [id*="static"], [class*="banner"], [id*="banner"], [class*="promo"], [class*="honor"], .msg-box, [id*="message"]')) continue;
         if (viewingAnchor && !isInViewingSitesSection(row, viewingAnchor, stopAnchor)) continue;
         if (!isVisible(row)) continue;
@@ -562,6 +576,9 @@ object SurfingJsScripts {
           var needle = needles[n];
           for (var i = 0; i < all.length; i++) {
             var el = all[i];
+            var rawFast = (el.textContent || el.value || '');
+            if (!rawFast || rawFast.length > 80) continue;
+            if (rawFast.toLowerCase().indexOf(needle) < 0) continue;
             if (viewingAnchor && !isInViewingSitesSection(el, viewingAnchor, stopAnchor)) continue;
             if (!isVisible(el)) continue;
             var t = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -597,6 +614,14 @@ object SurfingJsScripts {
             var bestScore = -1;
             for (var i = 0; i < all.length; i++) {
               var cand = all[i];
+              var rawFast = (cand.textContent || cand.value || '');
+              if (!rawFast || rawFast.length > 160) continue;
+              var rawLow = rawFast.toLowerCase();
+              var rawHit = false;
+              for (var rn = 0; rn < needles.length; rn++) {
+                if (rawLow.indexOf(needles[rn]) >= 0) { rawHit = true; break; }
+              }
+              if (!rawHit) continue;
               if (restrictToViewing && viewingAnchor && !isInViewingSitesSection(cand, viewingAnchor, stopAnchor)) continue;
               if (!isVisible(cand)) continue;
               var t = (cand.innerText || cand.textContent || cand.value || '').replace(/\s+/g, ' ').trim().toLowerCase();

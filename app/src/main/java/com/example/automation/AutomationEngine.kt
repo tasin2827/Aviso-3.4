@@ -723,21 +723,24 @@ class AutomationEngine(
       // STATE 1: Navigation, Login Pause, & 404 Recovery (YouTube strictly on Tab 0 & Tab 1)
       setStateLabel(EngineStatus.RUNNING, "[STATE 1] Inspecting aviso.bz (YouTube) Tab 1...")
       if (needsInitialNav) {
-        webViewManager.clearMainWebCache()
         val initialCheck = inspectMainPageJson(mode)
         if (initialCheck == null || !initialCheck.optBoolean("isYoutubeTasksPage", false)) {
+          val initCommit = webViewManager.mainCommitSeq.value
+          val initFinish = webViewManager.mainLoadSeq.value
           webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)
-          delay(900L)
+          webViewManager.awaitReloadCommittedOrFinished(0, initCommit, initFinish, 1_500L)
         }
         needsInitialNav = false
       }
 
-      var pageInfo = inspectMainPageWithWait(mode, maxWaitMs = 6_000L)
+      var pageInfo = inspectMainPageWithWait(mode, maxWaitMs = 5_000L)
       if (pageInfo == null) {
         log(LogLevel.WARN, "[STATE 1] DOM inspection returned empty -> reloading YouTube tasks")
+        val emptyCommit = webViewManager.mainCommitSeq.value
+        val emptyFinish = webViewManager.mainLoadSeq.value
         webViewManager.clearMainWebCache()
         webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)
-        delay(3500L)
+        webViewManager.awaitReloadCommittedOrFinished(0, emptyCommit, emptyFinish, 2_000L)
         continue
       }
 
@@ -773,22 +776,26 @@ class AutomationEngine(
           if (is404) "[STATE 1] 404 detected -> navigating sidebar Заработать -> YouTube"
           else "[STATE 1] Not on YouTube tasks -> navigating sidebar",
         )
+        val navCommit = webViewManager.mainCommitSeq.value
+        val navFinish = webViewManager.mainLoadSeq.value
         var navRes = webViewManager.evaluateJs(0, AvisoJsScripts.NAVIGATE_SIDEBAR_TO_YOUTUBE)
         if (navRes == "expanded_earn") {
-          delay(600L)
+          delay(350L)
           navRes = webViewManager.evaluateJs(0, AvisoJsScripts.NAVIGATE_SIDEBAR_TO_YOUTUBE)
         }
         if (!navRes.startsWith("clicked")) {
           webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)
         }
-        delay(3000L)
+        webViewManager.awaitReloadCommittedOrFinished(0, navCommit, navFinish, 2_000L)
         continue
       }
 
       if (pageInfo.optBoolean("isWrongYoutubeTab", false)) {
         log(LogLevel.STATE, "[STATE 1] Switching YouTube sub-tab to Все / All...")
+        val tabCommit = webViewManager.mainCommitSeq.value
+        val tabFinish = webViewManager.mainLoadSeq.value
         webViewManager.evaluateJs(0, AvisoJsScripts.ENSURE_YOUTUBE_ALL_TAB)
-        delay(2500L)
+        webViewManager.awaitReloadCommittedOrFinished(0, tabCommit, tabFinish, 1_800L)
         continue
       }
 
@@ -805,7 +812,7 @@ class AutomationEngine(
         log(LogLevel.STATE, "[YT DEBUG] Active task in progress detected on Tab 1 ('${activeTaskCheck?.optString("activeText", "")}') -> waiting to complete & confirm before next task")
         val finished = waitForActiveYouTubeTaskToFinishAndConfirm(activeRowHint, mode)
         if (finished) {
-          delay(2000L)
+          delay(150L)
         }
         continue
       }
@@ -827,8 +834,10 @@ class AutomationEngine(
         }
         if (!shouldStopDueToTimer()) {
           checkAndPauseIfCaptcha()
+          val qCommit = webViewManager.mainCommitSeq.value
+          val qFinish = webViewManager.mainLoadSeq.value
           webViewManager.loadUrl(0, startUrlForMode(mode))
-          delay(1500L)
+          webViewManager.awaitReloadCommittedOrFinished(0, qCommit, qFinish, 1_500L)
         }
         continue
       }
@@ -862,10 +871,12 @@ class AutomationEngine(
         if (!shouldStopDueToTimer() && consecutiveLikeTasks >= 5) {
           consecutiveLikeTasks = 0
           log(LogLevel.STATE, "Completed 5 Like tasks -> reloading page to check for Watch Video tasks")
+          val c5Commit = webViewManager.mainCommitSeq.value
+          val c5Finish = webViewManager.mainLoadSeq.value
           webViewManager.loadUrl(0, startUrlForMode(mode))
-          delay(2500L)
+          webViewManager.awaitReloadCommittedOrFinished(0, c5Commit, c5Finish, 2_000L)
         } else if (!shouldStopDueToTimer()) {
-          val jitterMs = Random.nextLong(1500L, 3001L)
+          val jitterMs = Random.nextLong(350L, 751L)
           setStateLabel(EngineStatus.RUNNING, "[STATE 8] Human jitter ${jitterMs}ms...")
           delay(jitterMs)
         }
@@ -903,8 +914,10 @@ class AutomationEngine(
         recordErrorSafe()
         syncReturnToYouTubeMainTab(resetTaskProgress = true)
         webViewManager.loadUrl(1, "about:blank")
+        val wdCommit = webViewManager.mainCommitSeq.value
+        val wdFinish = webViewManager.mainLoadSeq.value
         webViewManager.loadUrl(0, startUrlForMode(mode))
-        delay(5000L)
+        webViewManager.awaitReloadCommittedOrFinished(0, wdCommit, wdFinish, 2_500L)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -912,13 +925,15 @@ class AutomationEngine(
         recordErrorSafe()
         syncReturnToYouTubeMainTab(resetTaskProgress = true)
         webViewManager.loadUrl(1, "about:blank")
+        val errCommit = webViewManager.mainCommitSeq.value
+        val errFinish = webViewManager.mainLoadSeq.value
         webViewManager.loadUrl(0, startUrlForMode(mode))
-        delay(4000L)
+        webViewManager.awaitReloadCommittedOrFinished(0, errCommit, errFinish, 2_500L)
       }
 
-      // STATE 8: Human Jitter (1500ms - 3000ms)
+      // STATE 8: Human Jitter (350ms - 750ms)
       if (!shouldStopDueToTimer()) {
-        val jitterMs = Random.nextLong(1500L, 3001L)
+        val jitterMs = Random.nextLong(350L, 751L)
         setStateLabel(EngineStatus.RUNNING, "[STATE 8] Human jitter ${jitterMs}ms...")
         delay(jitterMs)
       }
@@ -956,7 +971,7 @@ class AutomationEngine(
     }
 
     val initialLeftSec = preCheck?.optInt("leftSec", -1) ?: -1
-    var maxPolls = ((if (initialLeftSec > 0) initialLeftSec else 35) + 25).coerceIn(30, 120) * 2
+    var maxPolls = ((if (initialLeftSec > 0) initialLeftSec else 35) + 25).coerceIn(30, 120) * 3
     var nonBusyStreak = 0
     var poll = 0
     while (poll < maxPolls) {
@@ -970,16 +985,16 @@ class AutomationEngine(
         return false
       }
 
-      if (poll % 4 == 0) {
+      if (poll % 8 == 0) {
         val debugTxt = webViewManager.evaluateJs(0, AvisoJsScripts.getActiveRowDebugTextJs(activeRowHint))
         if (debugTxt.isNotBlank() && debugTxt != "null") {
           log(LogLevel.INFO, "[YT DEBUG] Main active row text=\"$debugTxt\"")
         }
       }
 
-      if (poll % 5 == 0) {
+      if (poll % 8 == 0) {
         webViewManager.resumeTimersOnly()
-        webViewManager.evaluateJs(1, AvisoJsScripts.ENSURE_VIDEO_PLAYING, timeoutMs = 1_500L)
+        webViewManager.evaluateJs(1, AvisoJsScripts.ENSURE_VIDEO_PLAYING, timeoutMs = 1_200L)
       }
 
       val checkRaw = webViewManager.evaluateJs(0, AvisoJsScripts.CHECK_YOUTUBE_ACTIVE_TASK_IN_PROGRESS)
@@ -987,7 +1002,7 @@ class AutomationEngine(
       val leftSec = checkJson?.optInt("leftSec", -1) ?: -1
       val hasConfirm = checkJson?.optBoolean("hasConfirm", false) == true
       if (leftSec > 0) {
-        val neededPolls = (poll + ((leftSec + 20) * 2)).coerceAtMost(240)
+        val neededPolls = (poll + ((leftSec + 20) * 3)).coerceAtMost(360)
         if (neededPolls > maxPolls) maxPolls = neededPolls
       }
       if (hasConfirm || leftSec == 0) {
@@ -998,7 +1013,7 @@ class AutomationEngine(
       val locJson = runCatching { JSONObject(locRaw) }.getOrNull()
       if (locJson?.optBoolean("found", false) == true && locJson.optBoolean("enabled", false)) {
         nonBusyStreak = 0
-        delay(80L)
+        delay(60L)
         val isContinue = locJson.optBoolean("isContinue", false)
         val cx = locJson.optDouble("centerX", 0.0).toFloat()
         val cy = locJson.optDouble("centerY", 0.0).toFloat()
@@ -1010,30 +1025,33 @@ class AutomationEngine(
         }
 
         if (isContinue) {
-          log(LogLevel.STATE, "[YT DEBUG] Clicked 'продолжить просмотр' -> switching Tab 1 hidden=true for 4s")
+          log(LogLevel.STATE, "[YT DEBUG] Clicked 'продолжить просмотр' -> switching Tab 1 hidden=true for 3.5s")
           webViewManager.setMainTabFocused(false)
-          delay(4_000L)
+          delay(3_500L)
           webViewManager.setMainTabFocused(true)
           poll++
           continue
         }
 
-        log(LogLevel.STATE, "[YT DEBUG] Active task confirmed ('${locJson.optString("text", "Подтвердить просмотр")}') -> waiting 3s before reload")
-        delay(1500L)
-        val stillConfirmRaw = webViewManager.evaluateJs(0, locateConfirmScript, timeoutMs = 1_500L)
+        log(LogLevel.STATE, "[YT DEBUG] Active task confirmed ('${locJson.optString("text", "Подтвердить просмотр")}') -> verifying AJAX before reload")
+        delay(750L)
+        val stillConfirmRaw = webViewManager.evaluateJs(0, locateConfirmScript, timeoutMs = 1_200L)
         val stillConfirmJson = runCatching { JSONObject(stillConfirmRaw) }.getOrNull()
         if (stillConfirmJson?.optBoolean("found", false) == true &&
           stillConfirmJson.optBoolean("enabled", false) &&
           !stillConfirmJson.optBoolean("isContinue", false)
         ) {
           webViewManager.evaluateJs(0, AvisoJsScripts.CLICK_LOCKED_YT_CONFIRM_ONCE)
+          delay(1000L)
+        } else {
+          delay(350L)
         }
-        delay(1500L)
         setStateLabel(EngineStatus.RUNNING, "[YT DEBUG] Refreshing Tab 1 after confirm...")
+        val prevCommitSeq = webViewManager.mainCommitSeq.value
         val prevReloadSeq = webViewManager.mainLoadSeq.value
         webViewManager.reload(0)
 
-        val afterInfo = awaitMainPostReload(mode, prevReloadSeq)
+        val afterInfo = awaitMainPostReload(mode, prevCommitSeq, prevReloadSeq)
         val newBalance = afterInfo?.optDouble("balanceRub", -1.0) ?: -1.0
         val delta =
           if (newBalance >= 0.0 && prevBalance > 0.0 && newBalance >= prevBalance) {
@@ -1069,7 +1087,7 @@ class AutomationEngine(
           checkJson?.optBoolean("isCountdown", false) == true
       if (!stillBusy) {
         nonBusyStreak++
-        if (nonBusyStreak >= 3) {
+        if (nonBusyStreak >= 2) {
           log(LogLevel.INFO, "[YT DEBUG] Active task row no longer in progress")
           syncReturnToYouTubeMainTab(resetTaskProgress = true)
           return false
@@ -1078,18 +1096,19 @@ class AutomationEngine(
         nonBusyStreak = 0
       }
       poll++
-      delay(500L)
+      delay(300L)
     }
 
     // If after dynamic wait the stuck active task did not finish, click Отказаться so it clears cleanly
     syncReturnToYouTubeMainTab(resetTaskProgress = true)
     log(LogLevel.WARN, "[YT WARN] Active task remained stuck -> clicking Отказаться (Refuse to perform)")
     webViewManager.evaluateJs(0, AvisoJsScripts.clickRefuseTaskJs(activeRowHint))
-    delay(1500L)
+    delay(800L)
     webViewManager.loadUrl(1, "about:blank")
+    val refuseCommitSeq = webViewManager.mainCommitSeq.value
     val refuseReloadSeq = webViewManager.mainLoadSeq.value
     webViewManager.reload(0)
-    awaitMainPostReload(mode, refuseReloadSeq)
+    awaitMainPostReload(mode, refuseCommitSeq, refuseReloadSeq)
     return false
   }
 
@@ -1113,16 +1132,17 @@ class AutomationEngine(
     if (checkJson?.optBoolean("hasContinue", false) == true) {
       log(LogLevel.STATE, "[YT DEBUG] Recovering Tab 1 via 'продолжить просмотр'")
       webViewManager.evaluateJs(0, AvisoJsScripts.clickContinueTaskJs(activeRowId))
-      delay(1000L)
+      delay(700L)
     } else {
       log(LogLevel.WARN, "[YT WARN] Blank Tab 2 > 6s -> clicking Отказаться (Refuse) cleanly")
       webViewManager.evaluateJs(0, AvisoJsScripts.clickRefuseTaskJs(activeRowId))
-      delay(1200L)
+      delay(700L)
     }
     webViewManager.loadUrl(1, "about:blank")
+    val prevCommit = webViewManager.mainCommitSeq.value
     val prevSeq = webViewManager.mainLoadSeq.value
     webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)
-    webViewManager.awaitReloadFinished(0, prevSeq, 4_000L)
+    webViewManager.awaitReloadCommittedOrFinished(0, prevCommit, prevSeq, 2_000L)
   }
 
   private suspend fun executeSingleTaskCycle(targetWatchSec: Int, mode: AutomationTaskMode) {
@@ -1141,8 +1161,10 @@ class AutomationEngine(
     val clickJson = runCatching { JSONObject(clickRaw) }.getOrNull()
     if (clickJson == null || !clickJson.optBoolean("clicked", false)) {
       log(LogLevel.WARN, "[STATE 2] Failed to click YouTube link -> reloading page")
+      val failCommit = webViewManager.mainCommitSeq.value
+      val failFinish = webViewManager.mainLoadSeq.value
       webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)
-      delay(3000L)
+      webViewManager.awaitReloadCommittedOrFinished(0, failCommit, failFinish, 2_000L)
       return
     }
 
@@ -1173,7 +1195,8 @@ class AutomationEngine(
       var activeTab = 1
       var loadedInViewer = false
       var clickedInline = false
-      for (i in 0 until 20) {
+      val inlineStartScript = AvisoJsScripts.clickInlineStartTaskJs(activeRowId)
+      for (i in 0 until 28) {
         if (shouldStopDueToTimer()) return
         if (hasViewerLoadedTarget()) {
           loadedInViewer = true
@@ -1185,8 +1208,7 @@ class AutomationEngine(
           activeTab = 0
           break
         }
-        val inlineStartScript = AvisoJsScripts.clickInlineStartTaskJs(activeRowId)
-        if (!clickedInline && (i == 3 || i == 6 || i == 10)) {
+        if (!clickedInline && (i == 0 || i == 2 || i == 5 || i == 9)) {
           val inlineRes = webViewManager.evaluateJs(0, inlineStartScript)
           if (inlineRes.startsWith("clicked:") || inlineRes == "already_clicked") {
             clickedInline = true
@@ -1195,14 +1217,14 @@ class AutomationEngine(
             }
           }
         }
-        delay(250L)
+        delay(150L)
       }
 
       // Guard against duplicate clicks: if window already opened (slow network) or task is active in Tab 1, NEVER click another task
       if (!loadedInViewer && activeTab == 1) {
         if (hasViewerWindowOpened()) {
           log(LogLevel.INFO, "[YT DEBUG] Tab 2 popup opened -> waiting for target URL to load")
-          for (w in 0 until 20) {
+          for (w in 0 until 28) {
             if (shouldStopDueToTimer()) return
             if (hasViewerLoadedTarget()) {
               loadedInViewer = true
@@ -1214,7 +1236,7 @@ class AutomationEngine(
               activeTab = 0
               break
             }
-            delay(250L)
+            delay(150L)
           }
         } else {
           val preRetryActiveRaw = webViewManager.evaluateJs(0, AvisoJsScripts.CHECK_YOUTUBE_ACTIVE_TASK_IN_PROGRESS)
@@ -1229,13 +1251,13 @@ class AutomationEngine(
             return
           }
 
-          log(LogLevel.WARN, "[YT WARN] onCreateWindow did NOT fire within 5s -> recovering proxy & retrying same row inline start")
+          log(LogLevel.WARN, "[YT WARN] onCreateWindow did NOT fire -> recovering proxy & retrying same row inline start")
           webViewManager.prepareViewerForNextTask(isSurf = false)
-          val retryInline = webViewManager.evaluateJs(0, AvisoJsScripts.clickInlineStartTaskJs(activeRowId))
+          val retryInline = webViewManager.evaluateJs(0, inlineStartScript)
           if (retryInline.startsWith("clicked:") || retryInline == "already_clicked") {
             clickedInline = true
           }
-          for (i in 0 until 12) {
+          for (i in 0 until 18) {
             if (shouldStopDueToTimer()) return
             if (hasViewerLoadedTarget()) {
               loadedInViewer = true
@@ -1247,7 +1269,7 @@ class AutomationEngine(
               activeTab = 0
               break
             }
-            delay(250L)
+            delay(150L)
           }
           if (!loadedInViewer && activeTab == 1 && !hasViewerWindowOpened()) {
             val postRetryRaw = webViewManager.evaluateJs(0, AvisoJsScripts.CHECK_YOUTUBE_ACTIVE_TASK_IN_PROGRESS)
@@ -1266,10 +1288,10 @@ class AutomationEngine(
 
       if (loadedInViewer) {
         log(LogLevel.STATE, "Tab 2 (Viewer) active -> waiting for page DOM")
-        delay(450L)
+        delay(150L)
       } else if (activeTab == 0) {
         log(LogLevel.STATE, "Task opened inside Tab 1 -> handling in-place")
-        delay(450L)
+        delay(150L)
       } else {
         log(LogLevel.WARN, "[STATE 2] Tab 2 stayed at about:blank > 6s -> recovering cleanly on Tab 1")
         recoverBlankTab2OnTab1(activeRowId)
@@ -1317,11 +1339,11 @@ class AutomationEngine(
       if (checkBlankTab2Exceeded6s()) return
 
       var clickedStartWatching = false
-      // STATE 3: Conditional Step 1 ("Начать просмотр" / "Start viewing" / "Начать выполнение" / "Start execution") up to 4s
+      var clickedNachat = false
+      // STATE 3: Conditional Step 1 ("Начать просмотр" / "Start viewing" / "Начать выполнение" / "Start execution")
       if (!isOnYouTubeUrl(activeTab)) {
         setStateLabel(EngineStatus.RUNNING, "[STATE 3] Checking Начать просмотр / Start viewing...")
-        var clickedNachat = false
-        for (i in 0 until 10) {
+        for (i in 0 until 8) {
           checkAndPauseIfCaptcha()
           if (shouldStopDueToTimer()) return
           if (checkBlankTab2Exceeded6s()) return
@@ -1331,43 +1353,43 @@ class AutomationEngine(
             clickedNachat = true
             log(LogLevel.STATE, "[STATE 3] Clicked start-viewing button -> waiting navigation")
             for (w in 0 until 6) {
-              delay(350L)
+              delay(220L)
               if (isOnYouTubeUrl(activeTab)) break
             }
             break
           }
-          syncInterstitialTimerIfPresent()
+          if (i % 3 == 0) syncInterstitialTimerIfPresent()
           val immediateStart = webViewManager.evaluateJs(activeTab, AvisoJsScripts.CHECK_AND_CLICK_START_WATCHING)
           if (immediateStart.startsWith("clicked")) {
             clickedStartWatching = true
             log(LogLevel.STATE, "[STATE 3] Clicked 'Start Watching' directly")
-            delay(1000L)
+            delay(300L)
             break
           }
-          delay(350L)
+          delay(200L)
         }
         if (!clickedNachat && !clickedStartWatching) {
           log(LogLevel.INFO, "[STATE 3] No Step 1 button -> checking Step 2 (Start Watching)")
         }
       }
 
-      // STATE 4: Conditional Step 2 ("Start Watching") up to ~3.5s
+      // STATE 4: Conditional Step 2 ("Start Watching")
       if (!clickedStartWatching) {
-        val maxStartPolls = if (isOnYouTubeUrl(activeTab)) 2 else 9
+        val maxStartPolls = if (isOnYouTubeUrl(activeTab)) 1 else if (clickedNachat) 7 else 2
         setStateLabel(EngineStatus.RUNNING, "[STATE 4] Checking Start Watching...")
         for (i in 0 until maxStartPolls) {
           checkAndPauseIfCaptcha()
           if (shouldStopDueToTimer()) return
           if (checkBlankTab2Exceeded6s()) return
-          syncInterstitialTimerIfPresent()
+          if (i == 0) syncInterstitialTimerIfPresent()
           val res = webViewManager.evaluateJs(activeTab, AvisoJsScripts.CHECK_AND_CLICK_START_WATCHING)
           if (res.startsWith("clicked")) {
             clickedStartWatching = true
             log(LogLevel.STATE, "[STATE 4] Clicked 'Start Watching'")
-            delay(1000L)
+            delay(300L)
             break
           }
-          delay(350L)
+          delay(200L)
         }
         if (!clickedStartWatching) {
           log(LogLevel.INFO, "[STATE 4] No 'Start Watching' overlay -> proceeding to Watch")
@@ -1416,13 +1438,14 @@ class AutomationEngine(
             log(LogLevel.WARN, "[YT WARN] Video unavailable or blocked -> clicking Отказаться (Refuse to perform)")
             syncReturnToYouTubeMainTab(resetTaskProgress = true)
             webViewManager.evaluateJs(0, AvisoJsScripts.clickRefuseTaskJs(activeRowId))
-            delay(1500L)
+            delay(700L)
             if (activeTab == 1) {
               webViewManager.loadUrl(1, "about:blank")
             }
+            val deadCommitSeq = webViewManager.mainCommitSeq.value
             val deadReloadSeq = webViewManager.mainLoadSeq.value
             webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)
-            webViewManager.awaitReloadFinished(0, deadReloadSeq, 4_000L)
+            webViewManager.awaitReloadCommittedOrFinished(0, deadCommitSeq, deadReloadSeq, 2_000L)
             return
           }
         }
@@ -1492,17 +1515,17 @@ class AutomationEngine(
       syncReturnToYouTubeMainTab(resetTaskProgress = true)
       log(LogLevel.INFO, "[YT DEBUG] Tab1 focused -> polling for Подтвердить просмотр")
 
-      // STATE 7: Confirm View ("Подтвердить просмотр" / "Confirm viewing") on Tab 1 ONCE (poll up to 30s) + wait 3.0s for balance credit
+      // STATE 7: Confirm View ("Подтвердить просмотр" / "Confirm viewing") on Tab 1 ONCE (poll fast every 250ms)
       setStateLabel(EngineStatus.RUNNING, "[STATE 7] Waiting for Подтвердить просмотр...")
       var confirmedOnMain = false
       val locateConfirmScript = AvisoJsScripts.locateConfirmViewJs(activeRowId)
-      for (i in 0 until 60) {
+      for (i in 0 until 100) {
         checkAndPauseIfCaptcha()
         if (shouldStopDueToTimer()) {
           return
         }
 
-        if (i % 4 == 0) {
+        if (i % 8 == 0) {
           val debugTxt = webViewManager.evaluateJs(0, AvisoJsScripts.getActiveRowDebugTextJs(activeRowId))
           if (debugTxt.isNotBlank() && debugTxt != "null") {
             log(LogLevel.INFO, "[YT DEBUG] Tab1 focused -> ActiveRowText=\"$debugTxt\"")
@@ -1512,7 +1535,7 @@ class AutomationEngine(
         val locRaw = webViewManager.evaluateJs(0, locateConfirmScript)
         val locJson = runCatching { JSONObject(locRaw) }.getOrNull()
         if (locJson?.optBoolean("found", false) == true && locJson.optBoolean("enabled", false)) {
-          delay(80L)
+          delay(60L)
           val isContinue = locJson.optBoolean("isContinue", false)
           val cx = locJson.optDouble("centerX", 0.0).toFloat()
           val cy = locJson.optDouble("centerY", 0.0).toFloat()
@@ -1523,52 +1546,55 @@ class AutomationEngine(
             webViewManager.evaluateJs(0, AvisoJsScripts.CLICK_LOCKED_YT_CONFIRM_ONCE)
           }
           if (isContinue) {
-            log(LogLevel.STATE, "[YT DEBUG] Clicked 'продолжить просмотр' -> switching Tab 1 hidden=true for 4s")
+            log(LogLevel.STATE, "[YT DEBUG] Clicked 'продолжить просмотр' -> switching Tab 1 hidden=true for 3.5s")
             webViewManager.setMainTabFocused(false)
-            delay(4_000L)
+            delay(3_500L)
             webViewManager.setMainTabFocused(true)
             continue
           }
           confirmedOnMain = true
-          log(LogLevel.STATE, "[STATE 7] Clicked '${locJson.optString("text", "Подтвердить просмотр")}' -> waiting credit (3.0s)")
-          delay(1500L)
-          val stillConfirmRaw = webViewManager.evaluateJs(0, locateConfirmScript, timeoutMs = 1_500L)
+          log(LogLevel.STATE, "[STATE 7] Clicked '${locJson.optString("text", "Подтвердить просмотр")}' -> verifying AJAX credit")
+          delay(750L)
+          val stillConfirmRaw = webViewManager.evaluateJs(0, locateConfirmScript, timeoutMs = 1_200L)
           val stillConfirmJson = runCatching { JSONObject(stillConfirmRaw) }.getOrNull()
           if (stillConfirmJson?.optBoolean("found", false) == true &&
             stillConfirmJson.optBoolean("enabled", false) &&
             !stillConfirmJson.optBoolean("isContinue", false)
           ) {
             webViewManager.evaluateJs(0, AvisoJsScripts.CLICK_LOCKED_YT_CONFIRM_ONCE)
+            delay(1000L)
+          } else {
+            delay(350L)
           }
-          delay(1500L)
           break
         }
 
         // Check if timer still has time remaining (e.g. Осталось: 2 сек)
-        if (i % 2 == 0) {
+        if (i % 4 == 0) {
           val checkRaw = webViewManager.evaluateJs(0, AvisoJsScripts.CHECK_YOUTUBE_ACTIVE_TASK_IN_PROGRESS)
           val checkJson = runCatching { JSONObject(checkRaw) }.getOrNull()
           val leftSec = checkJson?.optInt("leftSec", -1) ?: -1
           if (leftSec > 0) {
-            log(LogLevel.INFO, "[YT DEBUG] Active row still has ${leftSec}s remaining -> switching Tab 1 hidden=true for 3s")
+            val hideWaitMs = (leftSec.coerceIn(1, 5) * 1000L)
+            log(LogLevel.INFO, "[YT DEBUG] Active row still has ${leftSec}s remaining -> switching Tab 1 hidden=true for ${hideWaitMs}ms")
             webViewManager.setMainTabFocused(false)
-            delay(3000L)
+            delay(hideWaitMs)
             webViewManager.setMainTabFocused(true)
           }
         }
 
-        delay(500L)
+        delay(250L)
       }
 
       if (confirmedOnMain) {
-        // Refresh Tab 1 once after clicking confirm & waiting 3s
         setStateLabel(EngineStatus.RUNNING, "[STATE 7] Refreshing Tab 1 after confirm...")
         log(LogLevel.STATE, "[STATE 7] Refreshing Tab 1 after confirm...")
+        val prevCommitSeq = webViewManager.mainCommitSeq.value
         val prevReloadSeq = webViewManager.mainLoadSeq.value
         webViewManager.reload(0)
 
         val prevBalance = _uiState.value.balanceRub
-        val afterInfo = awaitMainPostReload(mode, prevReloadSeq)
+        val afterInfo = awaitMainPostReload(mode, prevCommitSeq, prevReloadSeq)
         val newBalance = afterInfo?.optDouble("balanceRub", -1.0) ?: -1.0
         val delta =
           if (newBalance >= 0.0 && prevBalance > 0.0 && newBalance >= prevBalance) {
@@ -1597,10 +1623,11 @@ class AutomationEngine(
       } else {
         log(LogLevel.WARN, "[STATE 7] Подтвердить просмотр unavailable/expired -> clicking Отказаться to clear cleanly")
         webViewManager.evaluateJs(0, AvisoJsScripts.clickRefuseTaskJs(activeRowId))
-        delay(1500L)
+        delay(800L)
+        val refuseCommitSeq = webViewManager.mainCommitSeq.value
         val refuseReloadSeq = webViewManager.mainLoadSeq.value
         webViewManager.reload(0)
-        awaitMainPostReload(mode, refuseReloadSeq)
+        awaitMainPostReload(mode, refuseCommitSeq, refuseReloadSeq)
       }
 
       // Clear Tab 2 (viewerWebView) ONLY AFTER confirmation & balance credit completes
@@ -1796,10 +1823,10 @@ class AutomationEngine(
       loadedInViewer
     ) 1 else activeTab
 
-    // Step 4: Wait 2.5-3.5s for YouTube DOM ready, auto-skip ads (max 20s), then click Like ONLY if aria-pressed != 'true'
+    // Step 4: Wait briefly for YouTube DOM ready, auto-skip ads (max 20s), then click Like ONLY if aria-pressed != 'true'
     setStateLabel(EngineStatus.RUNNING, "[LIKE 3/4] Waiting for YouTube & skipping any ads...")
-    delay(2800L)
-    webViewManager.evaluateJs(ytTab, AvisoJsScripts.ENSURE_VIDEO_PLAYING, timeoutMs = 2_000L)
+    delay(1400L)
+    webViewManager.evaluateJs(ytTab, AvisoJsScripts.ENSURE_VIDEO_PLAYING, timeoutMs = 1_500L)
 
     var adWaitedSec = 0
     while (adWaitedSec < 20 && !shouldStopDueToTimer()) {
@@ -1809,18 +1836,18 @@ class AutomationEngine(
       if (!adRes.adShowing && !adRes.clicked) {
         break
       }
-      delay(1000L)
+      delay(800L)
       adWaitedSec++
     }
 
-    delay(1500L)
+    delay(500L)
     checkAndPauseIfCaptcha()
     if (shouldStopDueToTimer()) return
 
     // Double-check ad right before clicking Like in case mid-roll popped up
     trySkipYouTubeAdOnTab(ytTab)
 
-    val likeRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 4_000L)
+    val likeRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 3_000L)
     val likeJson = runCatching { JSONObject(likeRaw) }.getOrNull()
     val likeStatus = likeJson?.optString("status", "unknown") ?: "unknown"
     val likeCenterX = likeJson?.optDouble("centerX", 0.0)?.toFloat() ?: 0f
@@ -1835,9 +1862,9 @@ class AutomationEngine(
         log(LogLevel.STATE, "[LIKE 3/4] YouTube Like already active (aria-pressed=true)")
       }
       "clicked" -> {
-        log(LogLevel.STATE, "[LIKE 3/4] Clicked YouTube Like button -> verifying after 1s...")
-        delay(1000L)
-        val verifyRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CHECK_YOUTUBE_LIKE_STATUS, timeoutMs = 3_000L)
+        log(LogLevel.STATE, "[LIKE 3/4] Clicked YouTube Like button -> verifying...")
+        delay(650L)
+        val verifyRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CHECK_YOUTUBE_LIKE_STATUS, timeoutMs = 2_000L)
         val verifyJson = runCatching { JSONObject(verifyRaw) }.getOrNull()
         if (verifyJson?.optBoolean("pressed", false) == true) {
           likeConfirmed = true
@@ -1850,30 +1877,30 @@ class AutomationEngine(
           if (cx > 0f && cy > 0f) {
             log(LogLevel.WARN, "[LIKE 3/4] aria-pressed still false -> dispatching native MotionEvent tap")
             webViewManager.performNativeTap(ytTab, cx, cy, vw, vh)
-            delay(1200L)
-            val postTapRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CHECK_YOUTUBE_LIKE_STATUS, timeoutMs = 3_000L)
+            delay(800L)
+            val postTapRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CHECK_YOUTUBE_LIKE_STATUS, timeoutMs = 2_000L)
             val postTapJson = runCatching { JSONObject(postTapRaw) }.getOrNull()
             likeConfirmed = postTapJson?.optBoolean("pressed", false) == true
             if (likeConfirmed) {
               log(LogLevel.STATE, "[LIKE 3/4] Like verified via native tap (aria-pressed=true)")
             } else {
-              webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 4_000L)
-              delay(1000L)
+              webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 3_000L)
+              delay(700L)
             }
           } else {
             log(LogLevel.WARN, "[LIKE 3/4] Like state unconfirmed -> retrying JS click")
-            webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 4_000L)
-            delay(1000L)
+            webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 3_000L)
+            delay(700L)
           }
         }
       }
       else -> {
-        log(LogLevel.WARN, "[LIKE 3/4] Like button status=$likeStatus -> waiting 1.5s & retrying")
-        delay(1500L)
-        val retryRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 4_000L)
-        val retryJson = runCatching { JSONObject(retryRaw) }.getOrNull()
+        log(LogLevel.WARN, "[LIKE 3/4] Like button status=$likeStatus -> waiting 1s & retrying")
         delay(1000L)
-        val verifyRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CHECK_YOUTUBE_LIKE_STATUS, timeoutMs = 3_000L)
+        val retryRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CLICK_YOUTUBE_LIKE_BUTTON, timeoutMs = 3_000L)
+        val retryJson = runCatching { JSONObject(retryRaw) }.getOrNull()
+        delay(700L)
+        val verifyRaw = webViewManager.evaluateJs(ytTab, AvisoJsScripts.CHECK_YOUTUBE_LIKE_STATUS, timeoutMs = 2_000L)
         val verifyJson = runCatching { JSONObject(verifyRaw) }.getOrNull()
         if (verifyJson?.optBoolean("pressed", false) == true) {
           likeConfirmed = true
@@ -1889,16 +1916,12 @@ class AutomationEngine(
             ?: retryJson?.optDouble("vh", 0.0)?.toFloat() ?: 0f
           if (cx > 0f && cy > 0f) {
             webViewManager.performNativeTap(ytTab, cx, cy, vw, vh)
-            delay(1000L)
+            delay(700L)
           }
         }
       }
     }
-    if (likeConfirmed) {
-      delay(2000L)
-    } else {
-      delay(2000L)
-    }
+    delay(800L)
 
     try {
       // Step 5: Return to Tab 1 (keep Tab 2 open until confirm succeeds!), confirm Like, reload Tab 1, update stats, THEN clear Tab 2
@@ -1907,34 +1930,37 @@ class AutomationEngine(
       setStateLabel(EngineStatus.RUNNING, "[LIKE 4/4] Confirming Like on Tab 1...")
       val curMain = webViewManager.mainUrl.value
       if (!curMain.contains("work-youtube", ignoreCase = true) && !curMain.contains("tasks-youtube", ignoreCase = true)) {
+        val backCommit = webViewManager.mainCommitSeq.value
+        val backFinish = webViewManager.mainLoadSeq.value
         webViewManager.loadUrl(0, startUrlForMode(mode))
-        delay(2000L)
+        webViewManager.awaitReloadCommittedOrFinished(0, backCommit, backFinish, 1_800L)
       }
       syncReturnToYouTubeMainTab(resetTaskProgress = false)
 
       var confirmedLike = false
       val confirmJs = AvisoJsScripts.clickConfirmLikeJs(activeRowId)
-      for (i in 0 until 30) {
+      for (i in 0 until 45) {
         checkAndPauseIfCaptcha()
         if (shouldStopDueToTimer()) return
-        val confirmRaw = webViewManager.evaluateJs(0, confirmJs, timeoutMs = 3_000L)
+        val confirmRaw = webViewManager.evaluateJs(0, confirmJs, timeoutMs = 2_000L)
         val confirmJson = runCatching { JSONObject(confirmRaw) }.getOrNull()
         if (confirmJson?.optBoolean("clicked", false) == true) {
           confirmedLike = true
-          log(LogLevel.STATE, "[LIKE 4/4] Clicked '${confirmJson.optString("text", "Подтвердить лайк")}' -> waiting AJAX (2.7s)")
-          delay(2700L)
+          log(LogLevel.STATE, "[LIKE 4/4] Clicked '${confirmJson.optString("text", "Подтвердить лайк")}' -> waiting AJAX")
+          delay(1400L)
           break
         }
-        delay(400L)
+        delay(250L)
       }
 
       if (confirmedLike) {
         setStateLabel(EngineStatus.RUNNING, "[LIKE 4/4] Refreshing Tab 1 after Like confirm...")
+        val prevCommitSeq = webViewManager.mainCommitSeq.value
         val prevSeq = webViewManager.mainLoadSeq.value
         webViewManager.reload(0)
 
         val prevBalance = _uiState.value.balanceRub
-        val afterInfo = awaitMainPostReload(mode, prevSeq)
+        val afterInfo = awaitMainPostReload(mode, prevCommitSeq, prevSeq)
         val newBalance = afterInfo?.optDouble("balanceRub", -1.0) ?: -1.0
         val delta =
           if (newBalance >= 0.0 && prevBalance > 0.0 && newBalance >= prevBalance) {
@@ -1963,10 +1989,11 @@ class AutomationEngine(
       } else {
         log(LogLevel.WARN, "[LIKE 4/4] Подтвердить лайк unavailable/expired -> clicking Отказаться to clear cleanly")
         webViewManager.evaluateJs(0, AvisoJsScripts.clickRefuseTaskJs(activeRowId))
-        delay(1200L)
+        delay(800L)
+        val refuseCommitSeq = webViewManager.mainCommitSeq.value
         val refuseSeq = webViewManager.mainLoadSeq.value
         webViewManager.reload(0)
-        awaitMainPostReload(mode, refuseSeq)
+        awaitMainPostReload(mode, refuseCommitSeq, refuseSeq)
       }
 
       // Clear Tab 2 ONLY AFTER confirm finishes
@@ -2020,7 +2047,7 @@ class AutomationEngine(
 
   private suspend fun inspectMainPageWithWait(
     mode: AutomationTaskMode,
-    maxWaitMs: Long = 6_000L,
+    maxWaitMs: Long = 5_000L,
   ): JSONObject? {
     val deadline = System.currentTimeMillis() + maxWaitMs
     var latest: JSONObject? = null
@@ -2029,7 +2056,8 @@ class AutomationEngine(
       val info = inspectMainPageJson(mode)
       if (info != null) {
         latest = info
-        val ready = info.optString("readyState", "complete") != "loading"
+        val readyState = info.optString("readyState", "complete")
+        val ready = readyState != "loading"
         val isLogin = info.optBoolean("isLoginPage", false)
         val is404 = info.optBoolean("is404", false)
         val isTarget = info.optBoolean("isYoutubeTasksPage", false)
@@ -2041,40 +2069,50 @@ class AutomationEngine(
           return info
         }
         if (ready && isTarget) {
-          emptyReadyPolls++
-          if (emptyReadyPolls >= 2) {
+          if (readyState == "complete" || emptyReadyPolls >= 1) {
             return info
           }
+          emptyReadyPolls++
         } else {
           emptyReadyPolls = 0
         }
       }
-      if (System.currentTimeMillis() + 400L > deadline) break
-      delay(400L)
+      if (System.currentTimeMillis() + 180L > deadline) break
+      delay(180L)
     }
     return latest
   }
 
   private suspend fun awaitMainPostReload(
     mode: AutomationTaskMode,
+    prevCommitSeq: Long = -1L,
     prevLoadSeq: Long = -1L,
   ): JSONObject? {
-    if (prevLoadSeq >= 0L) {
-      webViewManager.awaitReloadFinished(tabIndex = 0, prevSeq = prevLoadSeq, maxWaitMs = 5_000L)
+    if (prevCommitSeq >= 0L || prevLoadSeq >= 0L) {
+      webViewManager.awaitReloadCommittedOrFinished(
+        tabIndex = 0,
+        prevCommitSeq = prevCommitSeq.coerceAtLeast(0L),
+        prevFinishSeq = prevLoadSeq.coerceAtLeast(0L),
+        maxWaitMs = 2_200L,
+      )
     } else {
-      delay(1200L)
+      delay(700L)
     }
     var latest: JSONObject? = null
-    for (i in 0 until 8) {
+    for (i in 0 until 12) {
       if (shouldStopDueToTimer()) break
       val info = inspectMainPageJson(mode)
       if (info != null) {
         latest = info
-        if (info.optString("readyState", "complete") != "loading") {
+        val ready = info.optString("readyState", "complete") != "loading"
+        val isTarget = info.optBoolean("isYoutubeTasksPage", false) ||
+          info.optBoolean("isLoginPage", false) ||
+          info.optBoolean("is404", false)
+        if (ready && (isTarget || i >= 3 || (prevLoadSeq >= 0L && webViewManager.mainLoadSeq.value > prevLoadSeq))) {
           return info
         }
       }
-      delay(350L)
+      delay(160L)
     }
     return latest
   }
