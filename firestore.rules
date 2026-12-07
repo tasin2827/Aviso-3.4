@@ -42,7 +42,7 @@ service cloud.firestore {
              (!('boundDeviceId' in data) || (data.boundDeviceId is string && data.boundDeviceId.size() >= 1 && data.boundDeviceId.size() <= 128)) &&
              (!('activeSessionToken' in data) || (data.activeSessionToken is string && data.activeSessionToken.size() >= 1 && data.activeSessionToken.size() <= 128)) &&
              (!('serverPing' in data) || data.serverPing == null || (data.serverPing is timestamp && data.serverPing <= request.time)) &&
-             data.planType in ['none', 'trial', '15d', '30d'] &&
+             (data.planType == 'none' || data.planType == 'trial' || isValidId(data.planType)) &&
              data.hasUsedTrial is bool &&
              (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp) &&
              (!('activatedCode' in data) || (data.activatedCode is string && isValidId(data.activatedCode))) &&
@@ -54,7 +54,8 @@ service cloud.firestore {
       let commonValid =
         data.uid == request.auth.uid &&
         data.userEmail is string && data.userEmail.size() <= 200 &&
-        data.packageType in ['15d', '30d'] &&
+        isValidId(data.packageType) &&
+        data.packageType != 'none' &&
         data.amount is int && data.amount >= 1 && data.amount <= 100000 &&
         (!('durationDays' in data) || (data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 365)) &&
         (!('amountBdt' in data) || (data.amountBdt is int && data.amountBdt == data.amount)) &&
@@ -102,29 +103,31 @@ service cloud.firestore {
              (!('senderBinanceId' in prev) ? !('senderBinanceId' in data) : data.senderBinanceId == prev.senderBinanceId) &&
              (!('screenshotBase64' in prev) ? !('screenshotBase64' in data) : data.screenshotBase64 == prev.screenshotBase64) &&
              data.createdAt == prev.createdAt &&
-             data.status in ['pending', 'approved', 'rejected'] &&
+             data.status in ['pending', 'approved', 'accepted', 'active', 'verified', 'completed', 'success', 'rejected', 'declined'] &&
              (!('rejectReason' in data) || data.rejectReason == null || (data.rejectReason is string && data.rejectReason.size() <= 300)) &&
              data.diff(prev).affectedKeys().hasAny(['status']) &&
-             data.diff(prev).affectedKeys().hasOnly(['status', 'rejectReason', 'approvedAt', 'updatedAt', 'approvedBy']);
+             data.diff(prev).affectedKeys().hasOnly(['status', 'rejectReason', 'approvedAt', 'acceptedAt', 'verifiedAt', 'updatedAt', 'approvedBy', 'expiresAt']);
     }
 
     function isValidApprovedPaymentUserSync(data, prev, userId) {
+      let reqDoc = get(/databases/$(database)/documents/payment_requests/$(data.lastApprovedRequestId)).data;
       return data.diff(prev).affectedKeys().hasAny(['planType', 'expiresAt']) &&
              data.diff(prev).affectedKeys().hasOnly(['planType', 'expiresAt', 'lastApprovedRequestId']) &&
-             data.planType in ['15d', '30d'] &&
+             isValidId(data.planType) &&
+             data.planType != 'none' &&
              data.expiresAt is timestamp &&
              data.expiresAt > request.time &&
              data.expiresAt <= request.time + duration.value(366, 'd') &&
              'lastApprovedRequestId' in data &&
              isValidId(data.lastApprovedRequestId) &&
              exists(/databases/$(database)/documents/payment_requests/$(data.lastApprovedRequestId)) &&
-             get(/databases/$(database)/documents/payment_requests/$(data.lastApprovedRequestId)).data.uid == userId &&
-             get(/databases/$(database)/documents/payment_requests/$(data.lastApprovedRequestId)).data.status == 'approved';
+             (('uid' in reqDoc && reqDoc.uid == userId) || ('userId' in reqDoc && reqDoc.userId == userId)) &&
+             reqDoc.status in ['approved', 'accepted', 'active', 'verified', 'completed', 'success'];
     }
 
     function isValidActivationCodeDoc(data) {
       return data.keys().hasAll(['targetPackage', 'active', 'maxUses', 'usedCount']) &&
-             data.targetPackage in ['any', '15d', '30d'] &&
+             isValidId(data.targetPackage) &&
              data.active is bool &&
              data.maxUses is int &&
              data.usedCount is int &&
@@ -156,7 +159,8 @@ service cloud.firestore {
 
     function isValidCodeRedeemUserUpdate(data, prev) {
       return data.diff(prev).affectedKeys().hasOnly(['planType', 'expiresAt', 'activatedCode']) &&
-             data.planType in ['15d', '30d'] &&
+             isValidId(data.planType) &&
+             data.planType != 'none' &&
              data.expiresAt is timestamp &&
              data.expiresAt > request.time &&
              data.expiresAt <= request.time + duration.value(366, 'd') &&
@@ -249,8 +253,18 @@ service cloud.firestore {
 
     // 3. payment_requests/{requestId}
     match /payment_requests/{requestId} {
-      allow get: if isSignedIn() && isValidId(requestId) && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        ('uid' in existing() && existing().uid == request.auth.uid) ||
+        ('userId' in existing() && existing().userId == request.auth.uid) ||
+        ('userEmail' in existing() && request.auth.token.email != null && existing().userEmail == request.auth.token.email) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        ('uid' in existing() && existing().uid == request.auth.uid) ||
+        ('userId' in existing() && existing().userId == request.auth.uid) ||
+        ('userEmail' in existing() && request.auth.token.email != null && existing().userEmail == request.auth.token.email) ||
+        isAdmin()
+      );
       allow create: if isSignedIn() &&
                        isValidId(requestId) &&
                        isValidPaymentRequestCreate(incoming()) &&
@@ -319,6 +333,20 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(docId);
       allow list: if isSignedIn();
       allow create, update, delete: if isAdmin() && isValidId(docId);
+    }
+
+    // 11. subscription_packages/{packageId} — Alternate admin-configured packages collection
+    match /subscription_packages/{packageId} {
+      allow get: if isSignedIn() && isValidId(packageId);
+      allow list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(packageId);
+    }
+
+    // 12. app_packages/{packageId} — Alternate admin-configured packages collection
+    match /app_packages/{packageId} {
+      allow get: if isSignedIn() && isValidId(packageId);
+      allow list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(packageId);
     }
   }
 }

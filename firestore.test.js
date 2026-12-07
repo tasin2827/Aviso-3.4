@@ -390,3 +390,68 @@ test("Binance payment_requests: valid payload with screenshotBase64 succeeds, ad
     adminDb.collection("payment_requests").doc("bin_req_1").update({ status: "approved" })
   );
 });
+
+test("dynamic packages & accepted payment sync: custom 60d package, subscription_packages, app_packages, accepted status", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("admins").doc(ADMIN_UID).set({ role: "admin" });
+    await db.collection("users").doc(ALICE_UID).set({
+      email: "alice@example.com",
+      activeDeviceId: "dev_alice_1",
+      planType: "none",
+      hasUsedTrial: false,
+      createdAt: new Date(Date.now() - 5000),
+    });
+    await db.collection("subscription_packages").doc("60d").set({
+      name: "VIP 60 Days",
+      price: 200,
+      durationDays: 60,
+      active: true,
+    });
+    await db.collection("app_packages").doc("7d").set({
+      name: "Weekly 7 Days",
+      price: 30,
+      durationDays: 7,
+      active: true,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+
+  await assertSucceeds(aliceDb.collection("subscription_packages").get());
+  await assertSucceeds(aliceDb.collection("app_packages").get());
+  await assertFails(aliceDb.collection("subscription_packages").doc("60d").update({ price: 1 }));
+
+  const now = new Date(Date.now() - 1000);
+  const batch = aliceDb.batch();
+  batch.set(aliceDb.collection("used_trx_ids").doc("TRX60DAYS"), {
+    uid: ALICE_UID,
+    createdAt: now,
+  });
+  batch.set(aliceDb.collection("payment_requests").doc("req_60d"), {
+    uid: ALICE_UID,
+    userEmail: "alice@example.com",
+    packageType: "60d",
+    amount: 200,
+    durationDays: 60,
+    paymentMethod: "Nagad",
+    senderNumber: "01712345678",
+    trxId: "TRX60DAYS",
+    status: "pending",
+    createdAt: now,
+  });
+  await assertSucceeds(batch.commit());
+
+  await assertSucceeds(
+    adminDb.collection("payment_requests").doc("req_60d").update({ status: "accepted" })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      planType: "60d",
+      expiresAt: new Date(Date.now() + 60 * 86400 * 1000),
+      lastApprovedRequestId: "req_60d",
+    })
+  );
+});

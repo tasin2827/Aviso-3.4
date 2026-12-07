@@ -12,18 +12,24 @@ enum class PlanType(val raw: String, val displayLabel: String) {
   NONE("none", "No Plan"),
   TRIAL("trial", "Trial"),
   DAYS_15("15d", "15D Plan"),
-  DAYS_30("30d", "30D Plan");
+  DAYS_30("30d", "30D Plan"),
+  CUSTOM("custom", "Active Plan");
 
   companion object {
     fun fromRaw(raw: String?): PlanType {
-      val clean = raw?.trim()?.lowercase() ?: return NONE
+      val clean = raw?.trim()?.lowercase(Locale.US) ?: return NONE
+      if (clean.isEmpty() || clean == "none" || clean == "null" || clean == "expired" ||
+        clean == "inactive" || clean == "revoked" || clean == "disabled"
+      ) {
+        return NONE
+      }
       return when {
         clean == "30d" || clean == "30" || clean == "30days" || clean == "30 days" || clean == "30day" ||
           clean.contains("pro") || clean.contains("month") -> DAYS_30
         clean == "15d" || clean == "15" || clean == "15days" || clean == "15 days" || clean == "15day" ||
           clean.contains("basic") -> DAYS_15
         clean == "trial" || clean.contains("trial") || clean == "free" -> TRIAL
-        else -> entries.firstOrNull { it.raw.equals(clean, ignoreCase = true) } ?: NONE
+        else -> CUSTOM
       }
     }
   }
@@ -41,12 +47,17 @@ enum class PaymentStatus(val raw: String) {
   REJECTED("rejected");
 
   companion object {
+    private val APPROVED_ALIASES =
+      setOf("approved", "accepted", "active", "verified", "completed", "success", "done")
+    private val PENDING_ALIASES = setOf("pending", "processing", "waiting")
+    private val REJECTED_ALIASES = setOf("rejected", "declined", "failed", "cancelled", "canceled")
+
     fun fromRaw(raw: String?): PaymentStatus? {
-      val clean = raw?.trim()?.lowercase() ?: return null
+      val clean = raw?.trim()?.lowercase(Locale.US) ?: return null
       return when {
-        clean == "approved" || clean == "accepted" || clean == "success" || clean == "done" -> APPROVED
-        clean == "pending" || clean == "processing" || clean == "waiting" -> PENDING
-        clean == "rejected" || clean == "declined" || clean == "failed" || clean == "cancelled" -> REJECTED
+        clean in APPROVED_ALIASES -> APPROVED
+        clean in PENDING_ALIASES -> PENDING
+        clean in REJECTED_ALIASES -> REJECTED
         else -> entries.firstOrNull { it.raw.equals(clean, ignoreCase = true) }
       }
     }
@@ -98,18 +109,27 @@ data class PaymentRequest(
 @Keep
 @IgnoreExtraProperties
 data class SubscriptionPackageConfig(
+  val id: String = "15d",
   val packageType: String = "15d",
   val name: String = "Basic Plan",
+  val description: String = "",
   val price: Int = 50,
   val durationDays: Int = 15,
-  val enabled: Boolean = true,
-  val description: String = "",
+  val usdRate: Double = 125.0,
+  val active: Boolean = true,
+  val sortOrder: Int = Int.MAX_VALUE,
+  val enabled: Boolean = active,
   val features: List<String> = emptyList(),
   val durationLabel: String = "",
-  val usdRate: Double = 125.0,
   val priceUsd: Double? = null,
   val usdCents: Int? = null,
 ) {
+  val priceBdt: Int
+    get() = price
+
+  val isAvailable: Boolean
+    get() = active && enabled
+
   fun effectiveUsdCents(): Int {
     val explicitCents = usdCents
     if (explicitCents != null && explicitCents > 0) return explicitCents
@@ -133,39 +153,76 @@ data class SubscriptionPackageConfig(
 }
 
 data class SubscriptionPackagesState(
-  val basic: SubscriptionPackageConfig =
-    SubscriptionPackageConfig(
-      packageType = "15d",
-      name = "Basic Plan",
-      price = 50,
-      durationDays = 15,
-      enabled = true,
-    ),
-  val pro: SubscriptionPackageConfig =
-    SubscriptionPackageConfig(
-      packageType = "30d",
-      name = "Pro Plan",
-      price = 100,
-      durationDays = 30,
-      enabled = true,
-    ),
+  val items: List<SubscriptionPackageConfig> = defaultPackages(),
+  val basic: SubscriptionPackageConfig = defaultBasic(),
+  val pro: SubscriptionPackageConfig = defaultPro(),
   val nagadNumber: String = "",
   val bkashNumber: String = "",
   val binancePayId: String = "",
   val usdRate: Double = 125.0,
+  val sourceName: String = "defaults",
+  val isLiveSynced: Boolean = false,
   val syncError: String? = null,
   val syncDebugInfo: String = "",
 ) {
+  fun activePackages(): List<SubscriptionPackageConfig> {
+    return items
+      .filter { it.isAvailable }
+      .sortedWith(
+        compareBy<SubscriptionPackageConfig> { it.sortOrder }
+          .thenBy { it.price }
+          .thenBy { it.durationDays }
+          .thenBy { it.name.lowercase(Locale.US) },
+      )
+  }
+
   fun forType(packageType: String): SubscriptionPackageConfig {
-    val clean = packageType.trim().lowercase()
+    val clean = packageType.trim().lowercase(Locale.US)
+    if (clean.isNotEmpty()) {
+      items.firstOrNull {
+        it.id.equals(clean, ignoreCase = true) ||
+          it.packageType.equals(clean, ignoreCase = true) ||
+          it.name.equals(clean, ignoreCase = true)
+      }?.let { return it }
+    }
     return if (clean == "30d" || clean == "pro" || clean == "pkg2" || clean == "pkg_2" ||
       clean == "plan2" || clean == "plan_2" || clean == "slot2" || clean == "2" ||
       clean.contains("pro") || clean.contains("30")
     ) {
-      pro
+      items.firstOrNull { it.packageType.equals("30d", ignoreCase = true) } ?: pro
     } else {
-      basic
+      items.firstOrNull { it.packageType.equals("15d", ignoreCase = true) }
+        ?: items.firstOrNull()
+        ?: basic
     }
+  }
+
+  companion object {
+    fun defaultBasic(): SubscriptionPackageConfig =
+      SubscriptionPackageConfig(
+        id = "15d",
+        packageType = "15d",
+        name = "Basic Plan",
+        price = 50,
+        durationDays = 15,
+        active = true,
+        sortOrder = 1,
+        enabled = true,
+      )
+
+    fun defaultPro(): SubscriptionPackageConfig =
+      SubscriptionPackageConfig(
+        id = "30d",
+        packageType = "30d",
+        name = "Pro Plan",
+        price = 100,
+        durationDays = 30,
+        active = true,
+        sortOrder = 2,
+        enabled = true,
+      )
+
+    fun defaultPackages(): List<SubscriptionPackageConfig> = listOf(defaultBasic(), defaultPro())
   }
 }
 
@@ -181,6 +238,7 @@ data class SubscriptionGateState(
   val userProfile: UserProfile? = null,
   val isPlanActive: Boolean = false,
   val activePlanType: PlanType = PlanType.NONE,
+  val activePlanLabel: String = "",
   val remainingMs: Long = 0L,
   val trialAvailableForDevice: Boolean = true,
   val latestPaymentRequest: PaymentRequest? = null,

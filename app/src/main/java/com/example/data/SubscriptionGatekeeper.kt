@@ -169,7 +169,7 @@ class SubscriptionGatekeeper(
           val freshReq =
             runCatching {
               withTimeoutOrNull(4500L) {
-                subscriptionRepository.fetchLatestPaymentRequestFromServer(uid).getOrNull()
+                subscriptionRepository.fetchLatestPaymentRequestFromServer(uid, email).getOrNull()
               }
             }.getOrNull()
 
@@ -196,45 +196,54 @@ class SubscriptionGatekeeper(
           recomputePlanWindow()
         }
 
-        subscriptionRepository
-          .observeUserProfile(uid)
-          .catch { e ->
-            if (e is CancellationException) throw e
-            _gateState.update {
-              it.copy(
-                isLoading = false,
-                snackbarMessage = e.localizedMessage ?: "Failed to sync account status.",
-              )
+        while (isActive) {
+          subscriptionRepository
+            .observeUserProfile(uid)
+            .catch { e ->
+              if (e is CancellationException) throw e
+              _gateState.update {
+                it.copy(
+                  isLoading = false,
+                  snackbarMessage = e.localizedMessage ?: "Failed to sync account status.",
+                )
+              }
             }
-          }
-          .collect { profile ->
-            handleProfileSnapshot(uid, profile)
-          }
+            .collect { profile ->
+              handleProfileSnapshot(uid, profile)
+            }
+          delay(3_000L)
+        }
       }
 
     packagesListenerJob =
       scope.launch {
-        subscriptionRepository
-          .observePackages()
-          .catch { e ->
-            if (e is CancellationException) throw e
-          }
-          .collect { livePackages ->
-            _gateState.update { it.copy(packages = livePackages) }
-            recomputePlanWindow()
-          }
+        while (isActive) {
+          subscriptionRepository
+            .observePackages()
+            .catch { e ->
+              if (e is CancellationException) throw e
+            }
+            .collect { livePackages ->
+              _gateState.update { it.copy(packages = livePackages) }
+              recomputePlanWindow()
+            }
+          delay(3_000L)
+        }
       }
 
     paymentListenerJob =
       scope.launch {
-        subscriptionRepository
-          .observeLatestPaymentRequest(uid)
-          .catch { e ->
-            if (e is CancellationException) throw e
-          }
-          .collect { latestReq ->
-            handlePaymentSnapshot(uid, latestReq)
-          }
+        while (isActive) {
+          subscriptionRepository
+            .observeLatestPaymentRequest(uid, email)
+            .catch { e ->
+              if (e is CancellationException) throw e
+            }
+            .collect { latestReq ->
+              handlePaymentSnapshot(uid, latestReq)
+            }
+          delay(3_000L)
+        }
       }
 
     countdownTickerJob =
@@ -372,13 +381,13 @@ class SubscriptionGatekeeper(
         0L
       }
 
-    // 2. Approved payment request self-healing window
+    // 2. Approved payment request self-healing window (supports approved/accepted/active/verified/completed/success)
     val isReqApproved =
       latestReq != null && PaymentStatus.fromRaw(latestReq.status) == PaymentStatus.APPROVED
     val reqPlan =
       if (isReqApproved) {
         when (val parsed = PlanType.fromRaw(latestReq!!.packageType)) {
-          PlanType.NONE -> PlanType.DAYS_15
+          PlanType.NONE -> PlanType.CUSTOM
           else -> parsed
         }
       } else {
@@ -414,25 +423,60 @@ class SubscriptionGatekeeper(
       }
 
     // Determine effective active plan and remaining duration:
-    // Once users/{uid} has synced lastApprovedRequestId == latestReq.id, treat users/{uid} as
-    // authoritative so Admin edits (extend, shorten, revoke, plan change) take effect immediately.
+    // If Admin explicitly revoked or expired this synced request on users/{uid}, honor revocation.
+    // Otherwise self-heal from approved payment_requests if users/{uid} wasn't updated yet.
     val requestAlreadySyncedToProfile =
       isReqApproved && profile != null && profile.lastApprovedRequestId == latestReq!!.id
-    val (effectivePlan, effectiveRemaining) =
-      if (requestAlreadySyncedToProfile) {
-        if (profileRemaining > 0L) profilePlan to profileRemaining else PlanType.NONE to 0L
+    val adminExplicitlyRevoked =
+      requestAlreadySyncedToProfile &&
+        (
+          profilePlan == PlanType.NONE ||
+            (hasValidServerClock && profileExpiresMs != null && profileExpiresMs > 0L && profileExpiresMs <= trueServerMs!!)
+          )
+    val (effectivePlan, effectiveRemaining, effectiveRawPlan) =
+      if (adminExplicitlyRevoked) {
+        Triple(PlanType.NONE, 0L, "")
       } else {
         when {
-          profileRemaining > 0L && profileRemaining >= reqRemaining -> profilePlan to profileRemaining
-          reqRemaining > 0L -> reqPlan to reqRemaining
-          profileRemaining > 0L -> profilePlan to profileRemaining
-          else -> PlanType.NONE to 0L
+          profileRemaining > 0L && profileRemaining >= reqRemaining ->
+            Triple(profilePlan, profileRemaining, profile?.planType.orEmpty())
+          reqRemaining > 0L ->
+            Triple(reqPlan, reqRemaining, latestReq?.packageType.orEmpty())
+          profileRemaining > 0L ->
+            Triple(profilePlan, profileRemaining, profile?.planType.orEmpty())
+          else ->
+            Triple(PlanType.NONE, 0L, "")
         }
       }
 
     val nowActive = effectivePlan != PlanType.NONE && effectiveRemaining > 0L
+    val effectiveLabel =
+      if (!nowActive) {
+        ""
+      } else if (effectivePlan == PlanType.TRIAL) {
+        PlanType.TRIAL.displayLabel
+      } else {
+        val cleanRaw = effectiveRawPlan.trim()
+        val matchedPkg =
+          if (cleanRaw.isNotEmpty()) {
+            cur.packages.items.firstOrNull {
+              it.id.equals(cleanRaw, ignoreCase = true) ||
+                it.packageType.equals(cleanRaw, ignoreCase = true) ||
+                it.name.equals(cleanRaw, ignoreCase = true)
+            }
+          } else {
+            null
+          }
+        matchedPkg?.name?.takeIf { it.isNotBlank() }
+          ?: if (effectivePlan == PlanType.CUSTOM && cleanRaw.isNotEmpty() && !cleanRaw.equals("active", true)) {
+            cleanRaw.uppercase()
+          } else {
+            effectivePlan.displayLabel
+          }
+      }
+
     val verifiedExpiresAtMs =
-      if (requestAlreadySyncedToProfile) {
+      if (adminExplicitlyRevoked) {
         profileExpiresMs ?: 0L
       } else {
         maxOf(profileExpiresMs ?: 0L, reqExpiresMs ?: 0L)
@@ -449,12 +493,14 @@ class SubscriptionGatekeeper(
 
     if (nowActive != cur.isPlanActive ||
       effectiveRemaining != cur.remainingMs ||
-      effectivePlan != cur.activePlanType
+      effectivePlan != cur.activePlanType ||
+      effectiveLabel != cur.activePlanLabel
     ) {
       _gateState.update {
         it.copy(
           isPlanActive = nowActive,
           activePlanType = if (nowActive) effectivePlan else PlanType.NONE,
+          activePlanLabel = effectiveLabel,
           remainingMs = effectiveRemaining,
           expiredNoticePending = if (justExpired) true else it.expiredNoticePending,
         )
@@ -504,8 +550,11 @@ class SubscriptionGatekeeper(
 
     val requestAlreadySyncedToProfile =
       isReqApproved && profile != null && profile.lastApprovedRequestId == latestReq!!.id
-    return if (requestAlreadySyncedToProfile) {
-      profile?.expiresAt?.toDate()?.time?.takeIf { it > 0L } ?: 0L
+    val adminExplicitlyRevoked =
+      requestAlreadySyncedToProfile &&
+        (profilePlan == PlanType.NONE || (profileExpiresMs > 0L && evalNowMs > 0L && profileExpiresMs <= evalNowMs))
+    return if (adminExplicitlyRevoked) {
+      profileExpiresMs
     } else {
       maxOf(profileExpiresMs, reqExpiresMs)
     }
@@ -651,14 +700,16 @@ class SubscriptionGatekeeper(
   }
 
   fun refreshSubscriptionStatus() {
-    val uid = authRepository.currentUser()?.uid ?: return
+    val authUser = authRepository.currentUser() ?: return
+    val uid = authUser.uid
+    val email = authUser.email.orEmpty()
     scope.launch(Dispatchers.IO) {
       _gateState.update { it.copy(isBusy = true) }
       subscriptionRepository.syncServerTime(uid)
       val deviceUsed = subscriptionRepository.hasDeviceUsedTrial(localDeviceId).getOrElse { true }
       val freshPackages = subscriptionRepository.fetchPackagesFromServer()
       val freshProfile = subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
-      val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid).getOrNull()
+      val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid, email).getOrNull()
 
       if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
         runCatching {
@@ -755,13 +806,15 @@ class SubscriptionGatekeeper(
         }
       }
     } else {
-      val uid = authRepository.currentUser()?.uid ?: return
+      val authUser = authRepository.currentUser() ?: return
+      val uid = authUser.uid
+      val email = authUser.email.orEmpty()
       scope.launch(Dispatchers.IO) {
         subscriptionRepository.syncServerTime(uid)
         val deviceUsed = subscriptionRepository.hasDeviceUsedTrial(localDeviceId).getOrElse { true }
         val freshPackages = subscriptionRepository.fetchPackagesFromServer()
         val freshProfile = subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
-        val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid).getOrNull()
+        val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid, email).getOrNull()
         if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
           runCatching {
             subscriptionRepository.syncApprovedPaymentToUserProfile(
@@ -867,7 +920,11 @@ class SubscriptionGatekeeper(
   }
 
   companion object {
-    fun formatRemainingCompact(ms: Long, planType: PlanType): String {
+    fun formatRemainingCompact(
+      ms: Long,
+      planType: PlanType,
+      customLabel: String = "",
+    ): String {
       val totalSec = (ms / 1000L).coerceAtLeast(0L)
       val days = totalSec / 86_400L
       val hours = (totalSec % 86_400L) / 3_600L
@@ -880,7 +937,8 @@ class SubscriptionGatekeeper(
           mins > 0L -> "${mins}m left"
           else -> "${secs}s left"
         }
-      return "${planType.displayLabel}: $timeStr"
+      val label = customLabel.ifBlank { planType.displayLabel }
+      return "$label: $timeStr"
     }
   }
 }

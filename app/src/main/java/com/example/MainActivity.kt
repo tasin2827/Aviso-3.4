@@ -349,6 +349,7 @@ private fun AppGatekeeperHost(
                   SubscriptionGatekeeper.formatRemainingCompact(
                     ms = gateState.remainingMs,
                     planType = gateState.activePlanType,
+                    customLabel = gateState.activePlanLabel,
                   )
                 AvisoPulseRoot(
                   viewModel = mainViewModel,

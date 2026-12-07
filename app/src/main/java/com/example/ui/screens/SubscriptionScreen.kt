@@ -67,6 +67,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -545,62 +546,60 @@ fun SubscriptionScreen(
             }
           }
 
-          val basicPkg = state.packages.basic
-          val proPkg = state.packages.pro
-          val basicHighlights =
-            basicPkg.features.ifEmpty {
-              listOf("Full YouTube & Surfing Automation", "Captcha Sound Alert", "Proxy Engine Included")
+          val activePackages = state.packages.activePackages()
+          val accentPalette = listOf(CyberAccent, CyberEmerald, CyberCyan, CyberAmber)
+
+          if (activePackages.isEmpty()) {
+            CyberGlassCard(borderColor = CyberSurfaceBorder) {
+              Text(
+                text = "No active subscription packages available right now. Tap Refresh to sync.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = CyberTextSecondary,
+              )
             }
-          val proHighlights =
-            proPkg.features.ifEmpty {
-              listOf("Best Value • ${proPkg.durationDays} Days Access", "24/7 Watchdog Protection", "Priority Support Access")
+          } else {
+            activePackages.forEachIndexed { index, pkg ->
+              key(pkg.id) {
+                val cardColor = accentPalette[index % accentPalette.size]
+                val pkgHighlights =
+                  pkg.features.ifEmpty {
+                    listOf(
+                      "${pkg.durationDays} Days Full Automation Access",
+                      "YouTube & Surfing + Captcha Alert",
+                      "Proxy Engine Included",
+                    )
+                  }
+                PackageCard(
+                  packageType = pkg.packageType,
+                  title = pkg.name,
+                  bdtPriceLabel = pkg.formattedBdt(),
+                  usdPriceLabel = pkg.formattedUsdWithCents(),
+                  durationLabel = pkg.durationLabel.ifBlank { "${pkg.durationDays} Days" },
+                  description = pkg.description,
+                  enabled = pkg.isAvailable,
+                  highlightColor = cardColor,
+                  highlights = pkgHighlights,
+                  isBusy = state.isBusy,
+                  hasPendingPayment = latestStatus == PaymentStatus.PENDING,
+                  onBuyNow = { selectedBuyPackage = pkg.id },
+                  onActivateCode = { code, clear -> onRedeemCode(code, pkg.packageType, clear) },
+                )
+              }
             }
-
-          // B. Package 1: Dynamic Basic Plan
-          PackageCard(
-            packageType = "15d",
-            title = basicPkg.name,
-            bdtPriceLabel = basicPkg.formattedBdt(),
-            usdPriceLabel = basicPkg.formattedUsdWithCents(),
-            durationLabel =
-              basicPkg.durationLabel.ifBlank { "${basicPkg.durationDays} Days" },
-            description = basicPkg.description,
-            enabled = basicPkg.enabled,
-            highlightColor = CyberAccent,
-            highlights = basicHighlights,
-            isBusy = state.isBusy,
-            hasPendingPayment = latestStatus == PaymentStatus.PENDING,
-            onBuyNow = { selectedBuyPackage = "15d" },
-            onActivateCode = { code, clear -> onRedeemCode(code, "15d", clear) },
-          )
-
-          // C. Package 2: Dynamic Pro Plan
-          PackageCard(
-            packageType = "30d",
-            title = proPkg.name,
-            bdtPriceLabel = proPkg.formattedBdt(),
-            usdPriceLabel = proPkg.formattedUsdWithCents(),
-            durationLabel =
-              proPkg.durationLabel.ifBlank { "${proPkg.durationDays} Days" },
-            description = proPkg.description,
-            enabled = proPkg.enabled,
-            highlightColor = CyberEmerald,
-            highlights = proHighlights,
-            isBusy = state.isBusy,
-            hasPendingPayment = latestStatus == PaymentStatus.PENDING,
-            onBuyNow = { selectedBuyPackage = "30d" },
-            onActivateCode = { code, clear -> onRedeemCode(code, "30d", clear) },
-          )
-
-          if (state.packages.syncDebugInfo.isNotBlank()) {
-            Text(
-              text = "Live Sync (${state.packages.syncDebugInfo})",
-              fontFamily = JetBrainsMonoFontFamily,
-              fontSize = 10.sp,
-              color = CyberTextMuted,
-              modifier = Modifier.padding(horizontal = 4.dp),
-            )
           }
+
+          val diagLine =
+            "Sync: ${activePackages.size} pkgs (${state.packages.sourceName}) | Req: ${latestReq?.status ?: "none"} | ${state.packages.syncError ?: "OK"}"
+          LaunchedEffect(diagLine) {
+            android.util.Log.i("SubscriptionScreen", diagLine)
+          }
+          Text(
+            text = diagLine,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 10.sp,
+            color = CyberTextMuted,
+            modifier = Modifier.padding(horizontal = 4.dp).testTag("subscription_sync_diagnostic"),
+          )
 
           Spacer(modifier = Modifier.height(12.dp))
         }
@@ -662,7 +661,7 @@ private fun PackageCard(
   onBuyNow: () -> Unit,
   onActivateCode: (code: String, onClear: () -> Unit) -> Unit,
 ) {
-  var enteredCode by remember { mutableStateOf("") }
+  var enteredCode by remember(packageType) { mutableStateOf("") }
 
   CyberGlassCard(borderColor = highlightColor.copy(alpha = 0.7f)) {
     Row(
@@ -675,7 +674,15 @@ private fun PackageCard(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Icon(
-          imageVector = if (packageType == "30d") Icons.Filled.Star else Icons.Filled.Bolt,
+          imageVector =
+            if (packageType.equals("30d", true) ||
+              title.contains("pro", ignoreCase = true) ||
+              title.contains("vip", ignoreCase = true)
+            ) {
+              Icons.Filled.Star
+            } else {
+              Icons.Filled.Bolt
+            },
           contentDescription = null,
           tint = highlightColor,
           modifier = Modifier.size(20.dp),
