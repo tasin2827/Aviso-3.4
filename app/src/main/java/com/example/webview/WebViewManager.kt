@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -167,8 +168,48 @@ class WebViewManager(
   private val _surfViewerVersion = MutableStateFlow(0)
   val surfViewerVersion: StateFlow<Int> = _surfViewerVersion.asStateFlow()
 
+  private val _mainLoadSeq = MutableStateFlow(0L)
+  val mainLoadSeq: StateFlow<Long> = _mainLoadSeq.asStateFlow()
+
+  private val _surfMainLoadSeq = MutableStateFlow(0L)
+  val surfMainLoadSeq: StateFlow<Long> = _surfMainLoadSeq.asStateFlow()
+
   fun setActiveLiveWebTab(tabIndex: Int) {
-    _activeLiveWebTab.value = tabIndex.coerceIn(0, 3)
+    val safeTab = tabIndex.coerceIn(0, 3)
+    _activeLiveWebTab.value = safeTab
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      applyActiveTabOrderOnMain(safeTab)
+    } else {
+      mainHandler.post { applyActiveTabOrderOnMain(safeTab) }
+    }
+  }
+
+  private fun applyActiveTabOrderOnMain(safeActive: Int) {
+    val container = _persistentWebContainer ?: return
+    val activeWebView = webViewForTab(safeActive)
+    for (idx in 0..3) {
+      val wv = webViewForTab(idx)
+      val isActive = idx == safeActive
+      wv.visibility = View.VISIBLE
+      wv.alpha = if (isActive) 1f else 0f
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        wv.translationZ = if (isActive) 1f else 0f
+      }
+      wv.isFocusable = isActive
+      wv.isFocusableInTouchMode = isActive
+      if (!isActive && wv.hasFocus()) {
+        wv.clearFocus()
+      }
+    }
+    if (activeWebView.parent === container) {
+      if (container.childCount == 0 || container.getChildAt(container.childCount - 1) !== activeWebView) {
+        container.bringChildToFront(activeWebView)
+        container.requestLayout()
+      }
+      activeWebView.requestFocus()
+      activeWebView.invalidate()
+      container.invalidate()
+    }
   }
 
   @Volatile var lastMainError: String? = null
@@ -183,10 +224,13 @@ class WebViewManager(
   private val mainHandler = Handler(Looper.getMainLooper())
 
   private var onViewerOpenedCallback: (() -> Unit)? = null
+  private var onViewerClosedCallback: (() -> Unit)? = null
   private var onSurfViewerOpenedCallback: (() -> Unit)? = null
   private var onSurfReturnToMainCallback: (() -> Unit)? = null
   private var pendingCaptureView: WebView? = null
   @Volatile private var keepBackgroundExecutionAlive: Boolean = false
+  @Volatile private var isMainTabFakeHidden: Boolean = false
+  @Volatile private var isSurfMainTabFakeHidden: Boolean = false
   @Volatile private var lastRoutedSurfUrl: String = ""
   @Volatile private var lastRoutedSurfMs: Long = 0L
 
@@ -206,6 +250,7 @@ class WebViewManager(
   private inner class BackgroundSafeWebView(
     context: Context,
     private val keepVisibleInBackground: () -> Boolean,
+    private val allowForceWindowFocus: () -> Boolean = { true },
   ) : WebView(context) {
     override fun onWindowVisibilityChanged(visibility: Int) {
       val effective = if (keepVisibleInBackground()) View.VISIBLE else visibility
@@ -223,7 +268,7 @@ class WebViewManager(
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-      val effective = if (keepVisibleInBackground()) true else hasWindowFocus
+      val effective = if (keepVisibleInBackground() && allowForceWindowFocus()) true else hasWindowFocus
       super.onWindowFocusChanged(effective)
     }
 
@@ -238,12 +283,18 @@ class WebViewManager(
       super.dispatchWindowVisibilityChanged(View.VISIBLE)
       super.onWindowVisibilityChanged(View.VISIBLE)
       super.onVisibilityChanged(this, View.VISIBLE)
-      super.onWindowFocusChanged(true)
+      if (allowForceWindowFocus()) {
+        super.onWindowFocusChanged(true)
+      }
     }
   }
 
   fun setOnViewerOpenedListener(listener: () -> Unit) {
     onViewerOpenedCallback = listener
+  }
+
+  fun setOnViewerClosedListener(listener: () -> Unit) {
+    onViewerClosedCallback = listener
   }
 
   fun setOnSurfViewerOpenedListener(listener: () -> Unit) {
@@ -256,6 +307,21 @@ class WebViewManager(
 
   fun notifySurfReturnToMain() {
     mainHandler.post { onSurfReturnToMainCallback?.invoke() }
+  }
+
+  fun returnFromViewerToMain(isSurf: Boolean) {
+    if (isSurf) {
+      if (_activeLiveWebTab.value == 3) {
+        setActiveLiveWebTab(2)
+      }
+      setSurfMainTabFocused(true)
+      notifySurfReturnToMain()
+    } else {
+      if (_activeLiveWebTab.value == 1) {
+        setActiveLiveWebTab(0)
+      }
+      setMainTabFocused(true)
+    }
   }
 
   fun setBackgroundKeepAlive(enabled: Boolean) {
@@ -276,7 +342,7 @@ class WebViewManager(
   private fun initWebViewsOnMain() {
     runCatching {
       if (_mainWebView == null) {
-        val wv = BackgroundSafeWebView(mainContextWrapper) { keepBackgroundExecutionAlive }
+        val wv = BackgroundSafeWebView(mainContextWrapper, { keepBackgroundExecutionAlive }, { !isMainTabFakeHidden })
         configureWebView(wv, isMain = true, isSurf = false)
         ensureOffscreenLayout(wv)
         if (keepBackgroundExecutionAlive) wv.forceVisibleKeepAlive()
@@ -284,14 +350,14 @@ class WebViewManager(
         _mainWebView = wv
       }
       if (_viewerWebView == null) {
-        val wv = BackgroundSafeWebView(viewerContextWrapper) { keepBackgroundExecutionAlive }
+        val wv = BackgroundSafeWebView(viewerContextWrapper, { keepBackgroundExecutionAlive })
         configureWebView(wv, isMain = false, isSurf = false)
         ensureOffscreenLayout(wv)
         if (keepBackgroundExecutionAlive) wv.forceVisibleKeepAlive()
         _viewerWebView = wv
       }
       if (_surfMainWebView == null) {
-        val wv = BackgroundSafeWebView(surfMainContextWrapper) { keepBackgroundExecutionAlive }
+        val wv = BackgroundSafeWebView(surfMainContextWrapper, { keepBackgroundExecutionAlive }, { !isSurfMainTabFakeHidden })
         configureWebView(wv, isMain = true, isSurf = true)
         ensureOffscreenLayout(wv)
         if (keepBackgroundExecutionAlive) wv.forceVisibleKeepAlive()
@@ -299,7 +365,7 @@ class WebViewManager(
         _surfMainWebView = wv
       }
       if (_surfViewerWebView == null) {
-        val wv = BackgroundSafeWebView(surfViewerContextWrapper) { keepBackgroundExecutionAlive }
+        val wv = BackgroundSafeWebView(surfViewerContextWrapper, { keepBackgroundExecutionAlive })
         configureWebView(wv, isMain = false, isSurf = true)
         ensureOffscreenLayout(wv)
         if (keepBackgroundExecutionAlive) wv.forceVisibleKeepAlive()
@@ -408,7 +474,7 @@ class WebViewManager(
         super.onPageStarted(view, url, favicon)
         val safeUrl = url.orEmpty()
         if (safeUrl.startsWith("http", ignoreCase = true) && view != null) {
-          if (!isMain || isSurf) {
+          if (!isMain) {
             runCatching { view.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null) }
           }
         }
@@ -451,14 +517,20 @@ class WebViewManager(
         super.onPageFinished(view, url)
         val safeUrl = url.orEmpty()
         when {
-          !isSurf && isMain -> _mainUrl.value = safeUrl
+          !isSurf && isMain -> {
+            _mainUrl.value = safeUrl
+            _mainLoadSeq.value = _mainLoadSeq.value + 1L
+          }
           !isSurf && !isMain -> _viewerUrl.value = safeUrl
-          isSurf && isMain -> _surfMainUrl.value = safeUrl
+          isSurf && isMain -> {
+            _surfMainUrl.value = safeUrl
+            _surfMainLoadSeq.value = _surfMainLoadSeq.value + 1L
+          }
           else -> _surfViewerUrl.value = safeUrl
         }
         runCatching { CookieManager.getInstance().flush() }
         if (safeUrl.startsWith("http", ignoreCase = true) && view != null) {
-          if (keepBackgroundExecutionAlive && (!isMain || isSurf)) {
+          if (keepBackgroundExecutionAlive && !isMain) {
             runCatching { view.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null) }
           }
           val tabIdx = tabIndexFor(isMain = isMain, isSurf = isSurf)
@@ -619,7 +691,12 @@ class WebViewManager(
     mainHandler.postDelayed(
       {
         runCatching {
-          val replacement = BackgroundSafeWebView(wrapper) { keepBackgroundExecutionAlive }
+          val replacement =
+            when {
+              !isSurf && isMain -> BackgroundSafeWebView(wrapper, { keepBackgroundExecutionAlive }, { !isMainTabFakeHidden })
+              isSurf && isMain -> BackgroundSafeWebView(wrapper, { keepBackgroundExecutionAlive }, { !isSurfMainTabFakeHidden })
+              else -> BackgroundSafeWebView(wrapper, { keepBackgroundExecutionAlive })
+            }
           configureWebView(replacement, isMain = isMain, isSurf = isSurf)
           when {
             !isSurf && isMain -> mainWebView = replacement
@@ -628,9 +705,12 @@ class WebViewManager(
             else -> surfViewerWebView = replacement
           }
 
-          if (!isSurf) {
+          if (!isSurf && _activeLiveWebTab.value <= 1) {
             _activeLiveWebTab.value = 0
             setMainTabFocused(true)
+          } else if (isSurf && _activeLiveWebTab.value >= 2) {
+            _activeLiveWebTab.value = 2
+            setSurfMainTabFocused(true)
           }
 
           val activeTab = _activeLiveWebTab.value
@@ -884,7 +964,7 @@ class WebViewManager(
           // window.opener, Referer, POST bodies, redirects, and one-time tokens stay intact.
           val oldViewer = _surfViewerWebView
           val parentContainer = (oldViewer?.parent as? ViewGroup) ?: _persistentWebContainer
-          val newViewer = BackgroundSafeWebView(surfViewerContextWrapper) { keepBackgroundExecutionAlive }
+          val newViewer = BackgroundSafeWebView(surfViewerContextWrapper, { keepBackgroundExecutionAlive })
           configureWebView(newViewer, isMain = false, isSurf = true)
           view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
 
@@ -907,12 +987,7 @@ class WebViewManager(
                 ViewGroup.LayoutParams.MATCH_PARENT,
               ),
             )
-            val activeView = webViewForTab(activeTab)
-            if (activeView.parent === parentContainer) {
-              activeView.visibility = View.VISIBLE
-              activeView.alpha = 1f
-              parentContainer.bringChildToFront(activeView)
-            }
+            applyActiveTabOrderOnMain(activeTab)
           } else {
             ensureOffscreenLayout(newViewer)
           }
@@ -947,7 +1022,7 @@ class WebViewManager(
           // window.opener, Referer, POST bodies, redirects, and autoplay work even with screen off.
           val oldViewer = _viewerWebView
           val parentContainer = (oldViewer?.parent as? ViewGroup) ?: _persistentWebContainer
-          val newViewer = BackgroundSafeWebView(viewerContextWrapper) { keepBackgroundExecutionAlive }
+          val newViewer = BackgroundSafeWebView(viewerContextWrapper, { keepBackgroundExecutionAlive })
           configureWebView(newViewer, isMain = false, isSurf = false)
           view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
           CookieManager.getInstance().setAcceptThirdPartyCookies(newViewer, true)
@@ -971,12 +1046,7 @@ class WebViewManager(
                 ViewGroup.LayoutParams.MATCH_PARENT,
               ),
             )
-            val activeView = webViewForTab(activeTab)
-            if (activeView.parent === parentContainer) {
-              activeView.visibility = View.VISIBLE
-              activeView.alpha = 1f
-              parentContainer.bringChildToFront(activeView)
-            }
+            applyActiveTabOrderOnMain(activeTab)
           } else {
             ensureOffscreenLayout(newViewer)
           }
@@ -1002,63 +1072,85 @@ class WebViewManager(
           return true
         }
 
-        if (proxyManager.isLeakProtectionBlocking()) {
-          onLog(LogLevel.PROXY, "Blocked Tab 2 popup to prevent IP leak")
-          return false
-        }
-        val oldViewer = _viewerWebView
-        val parentContainer = (oldViewer?.parent as? ViewGroup) ?: _persistentWebContainer
-        val newViewer = BackgroundSafeWebView(viewerContextWrapper) { keepBackgroundExecutionAlive }
-        configureWebView(newViewer, isMain = false, isSurf = false)
-        view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
-
-        _viewerWebView = newViewer
-        lastViewerError = null
-        _viewerUrl.value = "about:blank"
-        captchaAlertManager.clearTab(1)
-        _viewerOpenedTimestamp.value = System.currentTimeMillis()
-
-        if (parentContainer != null) {
-          parentContainer.removeView(oldViewer)
-          val activeTab = _activeLiveWebTab.value
-          newViewer.visibility = View.VISIBLE
-          newViewer.alpha = if (activeTab == 1) 1f else 0f
-          parentContainer.addView(
-            newViewer,
-            FrameLayout.LayoutParams(
-              ViewGroup.LayoutParams.MATCH_PARENT,
-              ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-          )
-          val activeView = webViewForTab(activeTab)
-          if (activeView.parent === parentContainer) {
-            activeView.visibility = View.VISIBLE
-            activeView.alpha = 1f
-            parentContainer.bringChildToFront(activeView)
+        if (!isMain && !isSurf) {
+          if (_activeLiveWebTab.value != 1 || _viewerUrl.value == "about:blank") {
+            return false
           }
-        } else {
-          ensureOffscreenLayout(newViewer)
-        }
-        _viewerVersion.value = _viewerVersion.value + 1
-        _webViewGeneration.value = _webViewGeneration.value + 1
-        if (keepBackgroundExecutionAlive) {
-          newViewer.forceVisibleKeepAlive()
-        }
+          if (proxyManager.isLeakProtectionBlocking()) {
+            onLog(LogLevel.PROXY, "Blocked Tab 2 popup to prevent IP leak")
+            return false
+          }
+          val oldViewer = _viewerWebView
+          val parentContainer = (oldViewer?.parent as? ViewGroup) ?: _persistentWebContainer
+          val newViewer = BackgroundSafeWebView(viewerContextWrapper, { keepBackgroundExecutionAlive })
+          configureWebView(newViewer, isMain = false, isSurf = false)
+          view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
 
-        oldViewer?.let { old ->
-          mainHandler.post {
-            runCatching {
-              old.stopLoading()
-              old.destroy()
+          _viewerWebView = newViewer
+          lastViewerError = null
+          _viewerUrl.value = "about:blank"
+          captchaAlertManager.clearTab(1)
+          _viewerOpenedTimestamp.value = System.currentTimeMillis()
+
+          if (parentContainer != null) {
+            parentContainer.removeView(oldViewer)
+            val activeTab = _activeLiveWebTab.value
+            newViewer.visibility = View.VISIBLE
+            newViewer.alpha = if (activeTab == 1) 1f else 0f
+            parentContainer.addView(
+              newViewer,
+              FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+              ),
+            )
+            applyActiveTabOrderOnMain(activeTab)
+          } else {
+            ensureOffscreenLayout(newViewer)
+          }
+          _viewerVersion.value = _viewerVersion.value + 1
+          _webViewGeneration.value = _webViewGeneration.value + 1
+          if (keepBackgroundExecutionAlive) {
+            newViewer.forceVisibleKeepAlive()
+          }
+
+          oldViewer?.let { old ->
+            mainHandler.post {
+              runCatching {
+                old.stopLoading()
+                old.destroy()
+              }
             }
           }
+
+          onLog(LogLevel.STATE, "Tab 2 link opened inside Viewer")
+          transport.webView = newViewer
+          resultMsg.sendToTarget()
+          return true
         }
 
-        onViewerOpenedCallback?.invoke()
-        onLog(LogLevel.STATE, "Tab 1/2 link opened in Tab 2 (Viewer)")
-        transport.webView = newViewer
-        resultMsg.sendToTarget()
-        return true
+        return false
+      }
+
+      override fun onCloseWindow(window: WebView?) {
+        super.onCloseWindow(window)
+        if (!isMain) {
+          if (isSurf) {
+            runCatching {
+              _surfViewerUrl.value = "about:blank"
+              lastRoutedSurfUrl = ""
+              window?.loadUrl("about:blank")
+            }
+            returnFromViewerToMain(isSurf = true)
+          } else {
+            runCatching {
+              _viewerUrl.value = "about:blank"
+              window?.loadUrl("about:blank")
+            }
+            returnFromViewerToMain(isSurf = false)
+            onViewerClosedCallback?.invoke()
+          }
+        }
       }
     }
   }
@@ -1125,15 +1217,8 @@ class WebViewManager(
           ),
         )
       }
-      webView.visibility = View.VISIBLE
-      webView.alpha = if (idx == safeActive) 1f else 0f
     }
-    val activeWebView = webViewForTab(safeActive)
-    activeWebView.visibility = View.VISIBLE
-    activeWebView.alpha = 1f
-    if (container.childCount == 0 || container.getChildAt(container.childCount - 1) !== activeWebView) {
-      container.bringChildToFront(activeWebView)
-    }
+    applyActiveTabOrderOnMain(safeActive)
   }
 
   fun syncPersistentContainer(activeTab: Int, container: FrameLayout, uiContext: Context) {
@@ -1234,7 +1319,10 @@ class WebViewManager(
       views.forEach { wv ->
         if (wv != null) {
           runCatching {
-            if (keepBackgroundExecutionAlive) {
+            val allowKeepAlive =
+              !(wv === _mainWebView && isMainTabFakeHidden) &&
+                !(wv === _surfMainWebView && isSurfMainTabFakeHidden)
+            if (keepBackgroundExecutionAlive && allowKeepAlive) {
               (wv as? BackgroundSafeWebView)?.forceVisibleKeepAlive()
             }
             wv.onResume()
@@ -1263,12 +1351,15 @@ class WebViewManager(
       listOf(_mainWebView, _viewerWebView, _surfMainWebView, _surfViewerWebView).forEach { wv ->
         if (wv != null) {
           runCatching {
-            if (keepBackgroundExecutionAlive && wv !== _mainWebView) {
+            val allowKeepAlive =
+              !(wv === _mainWebView && isMainTabFakeHidden) &&
+                !(wv === _surfMainWebView && isSurfMainTabFakeHidden)
+            if (keepBackgroundExecutionAlive && allowKeepAlive && wv !== _mainWebView && wv !== _surfMainWebView) {
               (wv as? BackgroundSafeWebView)?.forceVisibleKeepAlive()
             }
             wv.onResume()
             wv.resumeTimers()
-            if (keepBackgroundExecutionAlive && wv !== _mainWebView && (wv.url?.startsWith("http", ignoreCase = true) == true)) {
+            if (keepBackgroundExecutionAlive && wv !== _mainWebView && wv !== _surfMainWebView && (wv.url?.startsWith("http", ignoreCase = true) == true)) {
               wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
             }
           }
@@ -1282,7 +1373,10 @@ class WebViewManager(
       listOf(_mainWebView, _viewerWebView, _surfMainWebView, _surfViewerWebView).forEach { wv ->
         if (wv != null) {
           runCatching {
-            if (keepBackgroundExecutionAlive) {
+            val allowKeepAlive =
+              !(wv === _mainWebView && isMainTabFakeHidden) &&
+                !(wv === _surfMainWebView && isSurfMainTabFakeHidden)
+            if (keepBackgroundExecutionAlive && allowKeepAlive) {
               (wv as? BackgroundSafeWebView)?.forceVisibleKeepAlive()
             }
             wv.resumeTimers()
@@ -1529,6 +1623,7 @@ class WebViewManager(
   }
 
   fun setMainTabFocused(isFocused: Boolean) {
+    isMainTabFakeHidden = !isFocused
     mainHandler.post {
       val wv = _mainWebView ?: return@post
       val js = if (isFocused) {
@@ -1543,6 +1638,7 @@ class WebViewManager(
             try { document.hasFocus = function() { return true; }; } catch (_) {}
             try {
               window.dispatchEvent(new Event('focus'));
+              window.dispatchEvent(new Event('pageshow'));
               document.dispatchEvent(new Event('visibilitychange'));
             } catch (_) {}
           } catch (_) {}
@@ -1566,8 +1662,76 @@ class WebViewManager(
         })();
         """.trimIndent()
       }
+      if (isFocused) {
+        (wv as? BackgroundSafeWebView)?.forceVisibleKeepAlive()
+        if (_activeLiveWebTab.value == 0) {
+          wv.requestFocus()
+        }
+      } else if (wv.hasFocus()) {
+        wv.clearFocus()
+      }
       wv.evaluateJavascript(js, null)
     }
+  }
+
+  fun setSurfMainTabFocused(isFocused: Boolean) {
+    isSurfMainTabFakeHidden = !isFocused
+    mainHandler.post {
+      val wv = _surfMainWebView ?: return@post
+      val js = if (isFocused) {
+        """
+        (function() {
+          try {
+            window.__avisoSurfMainTabFocused = true;
+            try { Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true }); } catch (_) {}
+            try { Object.defineProperty(document, 'webkitHidden', { get: function() { return false; }, configurable: true }); } catch (_) {}
+            try { Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true }); } catch (_) {}
+            try { Object.defineProperty(document, 'webkitVisibilityState', { get: function() { return 'visible'; }, configurable: true }); } catch (_) {}
+            try { document.hasFocus = function() { return true; }; } catch (_) {}
+            try {
+              window.dispatchEvent(new Event('focus'));
+              window.dispatchEvent(new Event('pageshow'));
+              document.dispatchEvent(new Event('visibilitychange'));
+            } catch (_) {}
+          } catch (_) {}
+        })();
+        """.trimIndent()
+      } else {
+        """
+        (function() {
+          try {
+            window.__avisoSurfMainTabFocused = false;
+            try { Object.defineProperty(document, 'hidden', { get: function() { return true; }, configurable: true }); } catch (_) {}
+            try { Object.defineProperty(document, 'webkitHidden', { get: function() { return true; }, configurable: true }); } catch (_) {}
+            try { Object.defineProperty(document, 'visibilityState', { get: function() { return 'hidden'; }, configurable: true }); } catch (_) {}
+            try { Object.defineProperty(document, 'webkitVisibilityState', { get: function() { return 'hidden'; }, configurable: true }); } catch (_) {}
+            try { document.hasFocus = function() { return false; }; } catch (_) {}
+            try {
+              window.dispatchEvent(new Event('blur'));
+              document.dispatchEvent(new Event('visibilitychange'));
+            } catch (_) {}
+          } catch (_) {}
+        })();
+        """.trimIndent()
+      }
+      if (isFocused) {
+        (wv as? BackgroundSafeWebView)?.forceVisibleKeepAlive()
+        if (_activeLiveWebTab.value == 2) {
+          wv.requestFocus()
+        }
+      } else if (wv.hasFocus()) {
+        wv.clearFocus()
+      }
+      wv.evaluateJavascript(js, null)
+    }
+  }
+
+  suspend fun awaitReloadFinished(tabIndex: Int, prevSeq: Long, maxWaitMs: Long = 6_000L): Boolean {
+    val seqFlow = if (tabIndex == 2) _surfMainLoadSeq else _mainLoadSeq
+    return withTimeoutOrNull(maxWaitMs) {
+      seqFlow.first { it > prevSeq }
+      true
+    } ?: false
   }
 
   fun clearMainWebCache() {

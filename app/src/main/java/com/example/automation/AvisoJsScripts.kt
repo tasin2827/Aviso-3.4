@@ -665,9 +665,18 @@ object AvisoJsScripts {
           if (!isVis(cRow)) continue;
           var rText = (cRow.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
           if (!rText || rText.length > 400) continue;
-          var hasTimerLeft = rText.indexOf('осталось') >= 0 || rText.indexOf('left:') >= 0 || rText.indexOf('подождите') >= 0 || rText.indexOf('please wait') >= 0 || rText.indexOf('задание не завершено') >= 0;
+          var hasTimerLeft = rText.indexOf('осталось') >= 0 ||
+                             rText.indexOf('left:') >= 0 ||
+                             rText.indexOf('подождите') >= 0 ||
+                             rText.indexOf('please wait') >= 0 ||
+                             rText.indexOf('задание не завершено') >= 0 ||
+                             rText.indexOf('проверка') >= 0 ||
+                             rText.indexOf('выполняется') >= 0 ||
+                             rText.indexOf('приступить к выполнению') >= 0 ||
+                             rText.indexOf('начать выполнение') >= 0;
           var hasRefuse = rText.indexOf('отказаться') >= 0 || rText.indexOf('refuse') >= 0;
-          if (hasTimerLeft || (hasRefuse && (rText.indexOf('просмотр') >= 0 || rText.indexOf('видео') >= 0))) {
+          var hasCountdownClock = /\b\d{1,2}:\d{2}\b/.test(rText);
+          if (hasTimerLeft || (hasRefuse && (rText.indexOf('просмотр') >= 0 || rText.indexOf('видео') >= 0 || rText.indexOf('лайк') >= 0 || rText.indexOf('like') >= 0 || hasCountdownClock))) {
             var mMin = rText.match(/(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)/i);
             var mSec = rText.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)/i);
             var leftSec = (mMin || mSec) ? ((mMin ? parseInt(mMin[1], 10) * 60 : 0) + (mSec ? parseInt(mSec[1], 10) : 0)) : -1;
@@ -680,6 +689,28 @@ object AvisoJsScripts {
               activeRowId: cRow.id || '',
               activeText: rText.slice(0, 80)
             });
+          }
+        }
+        var adsRows = document.querySelectorAll('tr[id^="ads_"], tr[id^="ads-"], div[id^="ads_"], div[id^="ads-"]');
+        for (var a = 0; a < adsRows.length; a++) {
+          var aRow = adsRows[a];
+          if (!isVis(aRow)) continue;
+          var timerEl = aRow.querySelector('[id*="timer"], [class*="timer"], [id*="countdown"], [class*="countdown"]');
+          if (timerEl && isVis(timerEl)) {
+            var tTxt = (timerEl.innerText || timerEl.textContent || '').replace(/\s+/g, ' ').trim();
+            if (/\b\d{1,2}:\d{2}\b/.test(tTxt) || /\d+\s*(?:сек|sec)/i.test(tTxt)) {
+              var mClock = tTxt.match(/(\d{1,2}):(\d{2})/);
+              var clockSec = mClock ? (parseInt(mClock[1], 10) * 60 + parseInt(mClock[2], 10)) : -1;
+              return JSON.stringify({
+                inProgress: true,
+                hasConfirm: false,
+                isCountdown: true,
+                hasContinue: false,
+                leftSec: clockSec,
+                activeRowId: aRow.id || '',
+                activeText: tTxt.slice(0, 80)
+              });
+            }
           }
         }
         return JSON.stringify({ inProgress: false, hasConfirm: false, isCountdown: false, hasContinue: false, activeRowId: '', activeText: '' });
@@ -999,7 +1030,11 @@ object AvisoJsScripts {
             rLower.indexOf('задача выполнена') >= 0 ||
             rLower.indexOf('task completed') >= 0 ||
             rLower.indexOf('задание не завершено') >= 0 ||
-            rLower.indexOf('продолжить просмотр') >= 0
+            rLower.indexOf('продолжить просмотр') >= 0 ||
+            rLower.indexOf('приступить к выполнению') >= 0 ||
+            rLower.indexOf('начать выполнение') >= 0 ||
+            rLower.indexOf('проверка') >= 0 ||
+            rLower.indexOf('выполняется') >= 0
           ) continue;
           if (
             rLower.indexOf('подписаться на канал') >= 0 ||
@@ -1989,7 +2024,19 @@ object AvisoJsScripts {
             rLower.indexOf('confirm like') >= 0 ||
             rLower.indexOf('подтвердить просмотр') >= 0 ||
             rLower.indexOf('confirm viewing') >= 0 ||
-            rLower.indexOf('просмотрено') >= 0
+            rLower.indexOf('просмотрено') >= 0 ||
+            rLower.indexOf('left:') >= 0 ||
+            rLower.indexOf('осталось') >= 0 ||
+            rLower.indexOf('refuse') >= 0 ||
+            rLower.indexOf('отказаться') >= 0 ||
+            rLower.indexOf('задача выполнена') >= 0 ||
+            rLower.indexOf('task completed') >= 0 ||
+            rLower.indexOf('задание не завершено') >= 0 ||
+            rLower.indexOf('продолжить') >= 0 ||
+            rLower.indexOf('приступить к выполнению') >= 0 ||
+            rLower.indexOf('начать выполнение') >= 0 ||
+            rLower.indexOf('проверка') >= 0 ||
+            rLower.indexOf('выполняется') >= 0
           ) continue;
           if (
             rLower.indexOf('подписаться на канал') >= 0 ||
@@ -2538,7 +2585,7 @@ object AvisoJsScripts {
         var rLower = rText.toLowerCase();
         var rowClass = (row.className || '').toLowerCase();
         if (rLower.indexOf('статические ссылки') >= 0 || rLower.indexOf('static links') >= 0 || rLower.indexOf('подписаться на канал') >= 0 || rLower.indexOf('subscribe to') >= 0 || rLower.indexOf('поставить лайк') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch the video') >= 0) continue;
-        if (rLower.indexOf('подтвердить просмотр') >= 0 || rLower.indexOf('confirm viewing') >= 0 || rLower.indexOf('просмотрено') >= 0 || rLower.indexOf('задача выполнена') >= 0 || rLower.indexOf('task completed') >= 0 || rowClass.indexOf('completed') >= 0 || rowClass.indexOf('success') >= 0) continue;
+        if (rLower.indexOf('подтвердить просмотр') >= 0 || rLower.indexOf('confirm viewing') >= 0 || rLower.indexOf('просмотрено') >= 0 || rLower.indexOf('задача выполнена') >= 0 || rLower.indexOf('task completed') >= 0 || rLower.indexOf('осталось') >= 0 || rLower.indexOf('left:') >= 0 || rLower.indexOf('отказаться') >= 0 || rLower.indexOf('refuse') >= 0 || rLower.indexOf('подождите') >= 0 || rLower.indexOf('please wait') >= 0 || rLower.indexOf('задание не завершено') >= 0 || rLower.indexOf('проверка') >= 0 || rLower.indexOf('выполняется') >= 0 || rowClass.indexOf('completed') >= 0 || rowClass.indexOf('success') >= 0) continue;
         if (rLower.indexOf('просмотр сайта') < 0 && rLower.indexOf('view website') < 0 && rLower.indexOf('view site') < 0 && rLower.indexOf('view the site') < 0) continue;
         rawRows.push(row);
       }
@@ -2655,15 +2702,25 @@ object AvisoJsScripts {
             if (
               rTxt.indexOf('подождите') >= 0 ||
               rTxt.indexOf('осталось') >= 0 ||
+              rTxt.indexOf('left:') >= 0 ||
               rTxt.indexOf('please wait') >= 0 ||
               rTxt.indexOf('sec left') >= 0 ||
               rTxt.indexOf('remaining') >= 0 ||
-              /\b00:\d{2}\b/.test(rTxt)
+              rTxt.indexOf('отказаться') >= 0 ||
+              rTxt.indexOf('refuse') >= 0 ||
+              rTxt.indexOf('задание не завершено') >= 0 ||
+              rTxt.indexOf('проверка') >= 0 ||
+              rTxt.indexOf('выполняется') >= 0 ||
+              rTxt.indexOf('приступить к просмотру') >= 0 ||
+              rTxt.indexOf('начать просмотр') >= 0 ||
+              rTxt.indexOf('start viewing') >= 0 ||
+              /\b\d{1,2}:\d{2}\b/.test(rTxt)
             ) {
               return {
                 inProgress: true,
                 hasConfirm: false,
                 confirmEnabled: false,
+                isInlineStart: (rTxt.indexOf('приступить к просмотру') >= 0 || rTxt.indexOf('начать просмотр') >= 0 || rTxt.indexOf('start viewing') >= 0),
                 activeRowId: rEl.id || '',
                 activeText: rTxt.slice(0, 60)
               };
@@ -2676,6 +2733,7 @@ object AvisoJsScripts {
                   inProgress: true,
                   hasConfirm: false,
                   confirmEnabled: false,
+                  isInlineStart: false,
                   activeRowId: rEl.id || '',
                   activeText: timerTxt.slice(0, 60)
                 };
@@ -2738,7 +2796,7 @@ object AvisoJsScripts {
               if ((rows[i].id || '') === targetRowId) { ordered.push(rows[i]); break; }
             }
           }
-          if (!(strictTargetOnly && targetRowId)) {
+          if (!strictTargetOnly) {
             for (var r = 0; r < rows.length; r++) {
               var candRow = rows[r];
               var cid = candRow.id || '';

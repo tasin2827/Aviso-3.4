@@ -38,16 +38,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private val captchaAlertManager = container.captchaAlertManager
   val webViewManager: WebViewManager = container.webViewManager
 
-  private val _activeWebTabOverride = MutableStateFlow<Int?>(null)
-
   init {
     webViewManager.setOnSurfViewerOpenedListener {
-      if (uiState.value.activeWebTab == 2) {
+      if (webViewManager.activeLiveWebTab.value == 2) {
         setActiveWebTab(3)
       }
     }
     webViewManager.setOnSurfReturnToMainListener {
-      if (uiState.value.activeWebTab == 3) {
+      if (webViewManager.activeLiveWebTab.value == 3) {
         setActiveWebTab(2)
       }
     }
@@ -62,8 +60,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       ) { base, surf, captcha -> Triple(base, surf, captcha) },
       webViewManager.surfMainUrl,
       webViewManager.surfViewerUrl,
-      _activeWebTabOverride,
-    ) { (base, surf, captcha), surfMainUrl, surfViewerUrl, tabOverride ->
+      webViewManager.activeLiveWebTab,
+    ) { (base, surf, captcha), surfMainUrl, surfViewerUrl, liveWebTab ->
       val combinedBalance =
         if (surf.surfBalanceRub >= 0.0 && base.balanceRub <= 0.0) {
           surf.surfBalanceRub
@@ -74,7 +72,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
       base.copy(
         balanceRub = combinedBalance,
-        activeWebTab = tabOverride ?: base.activeWebTab,
+        activeWebTab = liveWebTab,
         surfMainTabUrl = surfMainUrl,
         surfViewerTabUrl = surfViewerUrl,
         surfEnabled = surf.surfEnabled,
@@ -107,8 +105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun openLiveWebTab1() {
     engine.setAutomationSubMode(AutomationSubMode.LIVE_WEB)
-    _activeWebTabOverride.value = null
-    engine.setActiveWebTab(0)
+    setActiveWebTab(0)
     _selectedTab.value = MainNavTab.AUTOMATION
   }
 
@@ -155,11 +152,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setActiveWebTab(tab: Int) {
     val clamped = tab.coerceIn(0, 3)
+    webViewManager.setActiveLiveWebTab(clamped)
     if (clamped <= 1) {
-      _activeWebTabOverride.value = null
       engine.setActiveWebTab(clamped)
-    } else {
-      _activeWebTabOverride.value = clamped
     }
   }
 

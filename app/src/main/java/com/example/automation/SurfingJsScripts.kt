@@ -132,6 +132,15 @@ object SurfingJsScripts {
           rLower.indexOf('просмотрено') >= 0 ||
           rLower.indexOf('задача выполнена') >= 0 ||
           rLower.indexOf('task completed') >= 0 ||
+          rLower.indexOf('осталось') >= 0 ||
+          rLower.indexOf('left:') >= 0 ||
+          rLower.indexOf('отказаться') >= 0 ||
+          rLower.indexOf('refuse') >= 0 ||
+          rLower.indexOf('подождите') >= 0 ||
+          rLower.indexOf('please wait') >= 0 ||
+          rLower.indexOf('задание не завершено') >= 0 ||
+          rLower.indexOf('проверка') >= 0 ||
+          rLower.indexOf('выполняется') >= 0 ||
           rowClass.indexOf('completed') >= 0 ||
           rowClass.indexOf('success') >= 0
         ) continue;

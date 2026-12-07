@@ -293,10 +293,6 @@ private fun LiveWebSection(
 ) {
   val activeTab by webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
 
-  LaunchedEffect(state.activeWebTab) {
-    webViewManager.setActiveLiveWebTab(state.activeWebTab)
-  }
-
   if (state.isFullscreenWeb) {
     Box(modifier = modifier.fillMaxSize()) {
       LiveWebHostSlot(
