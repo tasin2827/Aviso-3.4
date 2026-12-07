@@ -11,12 +11,22 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.View.MeasureSpec
+import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.AvisoPulseApp
 import com.example.MainActivity
 import com.example.R
@@ -52,6 +62,22 @@ class AutomationForegroundService : Service() {
   @Volatile private var lastNotifiedCaptchaRinging: Boolean = false
   private var surfSupervisorJob: Job? = null
   @Volatile private var isScreenReceiverRegistered = false
+  private val mainHandler = Handler(Looper.getMainLooper())
+  @Volatile private var isHeartbeatRunning = false
+  private var overlayWindowManager: WindowManager? = null
+  private var overlayWrapper: OverlayHostFrameLayout? = null
+
+  private val webViewHeartbeatRunnable =
+    object : Runnable {
+      override fun run() {
+        if (isExplicitStop || !engine.isSessionActive()) {
+          isHeartbeatRunning = false
+          return
+        }
+        webViewManager.heartbeatResumeAllWebViews()
+        mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+      }
+    }
 
   private val screenStateReceiver =
     object : BroadcastReceiver() {
@@ -61,7 +87,9 @@ class AutomationForegroundService : Service() {
           if (!isExplicitStop && engine.isSessionActive()) {
             acquireLocks()
             webViewManager.setBackgroundKeepAlive(true)
-            webViewManager.ensureActiveTimers()
+            attachServiceOverlay()
+            startWebViewHeartbeat()
+            webViewManager.heartbeatResumeAllWebViews()
             scheduleWatchdog(this@AutomationForegroundService, 30_000L)
           }
         }
@@ -84,6 +112,10 @@ class AutomationForegroundService : Service() {
     (application as AvisoPulseApp).container.subscriptionGatekeeper
   }
 
+  private val proxyManager by lazy {
+    (application as AvisoPulseApp).container.proxyManager
+  }
+
   private val webViewManager by lazy {
     (application as AvisoPulseApp).container.webViewManager
   }
@@ -91,6 +123,7 @@ class AutomationForegroundService : Service() {
   override fun onCreate() {
     super.onCreate()
     notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    overlayWindowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     createNotificationChannel()
     registerScreenStateReceiver()
   }
@@ -112,7 +145,13 @@ class AutomationForegroundService : Service() {
     when (intent?.action) {
       ACTION_STOP -> {
         isExplicitStop = true
-        engine.log(LogLevel.WARN, "Automation stopped: manual Stop command received")
+        isServiceRunning = false
+        val reason =
+          intent.getStringExtra(EXTRA_STOP_REASON)?.takeIf { it.isNotBlank() }
+            ?: "Manual Stop command received"
+        engine.log(LogLevel.WARN, "[ENGINE STOP REASON] $reason")
+        stopWebViewHeartbeat()
+        detachServiceOverlay()
         surfSupervisorJob?.cancel()
         surfSupervisorJob = null
         gatekeeper.stopServiceMonitoring()
@@ -130,8 +169,34 @@ class AutomationForegroundService : Service() {
         captchaAlertManager.silenceAlert()
         postNotificationThrottled(engine.uiState.value, forceImmediate = true)
       }
+      ACTION_APP_BACKGROUNDED -> {
+        if (!isExplicitStop && engine.isSessionActive()) {
+          isServiceRunning = true
+          acquireLocks()
+          webViewManager.setBackgroundKeepAlive(true)
+          val bgNotification = buildNotification(engine.uiState.value)
+          lastNotificationMs = System.currentTimeMillis()
+          startForegroundCompat(bgNotification)
+          attachServiceOverlay()
+          startWebViewHeartbeat()
+          scheduleWatchdog(this, 30_000L)
+        } else {
+          val fallbackNotification = buildNotification(engine.uiState.value)
+          startForegroundCompat(fallbackNotification)
+          stopForeground(STOP_FOREGROUND_REMOVE)
+          stopSelf()
+          return START_NOT_STICKY
+        }
+      }
+      ACTION_APP_FOREGROUNDED -> {
+        detachServiceOverlay()
+        if (!isExplicitStop && engine.isSessionActive()) {
+          startWebViewHeartbeat()
+        }
+      }
       ACTION_START -> {
         isExplicitStop = false
+        isServiceRunning = true
         acquireLocks()
         registerScreenStateReceiver()
         webViewManager.setBackgroundKeepAlive(true)
@@ -148,6 +213,8 @@ class AutomationForegroundService : Service() {
         if (surfingEngine.isSurfActive() || surfMode) {
           surfingEngine.startSurfing(resetCounters = true)
         }
+        ensureServiceProxyActive()
+        startWebViewHeartbeat()
         startSurfSupervisor()
         scheduleWatchdog(this, 30_000L)
       }
@@ -165,6 +232,7 @@ class AutomationForegroundService : Service() {
       }
       ACTION_WATCHDOG_RESUME, null -> {
         isExplicitStop = false
+        isServiceRunning = true
         acquireLocks()
         registerScreenStateReceiver()
         webViewManager.setBackgroundKeepAlive(true)
@@ -181,6 +249,8 @@ class AutomationForegroundService : Service() {
           if ((surfingEngine.isSurfActive() || surfMode) && !surfingEngine.isSurfRunning()) {
             surfingEngine.startSurfing(resetCounters = false)
           }
+          ensureServiceProxyActive()
+          startWebViewHeartbeat()
           startSurfSupervisor()
           scheduleWatchdog(this, 30_000L)
         } else {
@@ -199,10 +269,18 @@ class AutomationForegroundService : Service() {
               if (cfg.surfEnabled || isSurfMode) {
                 surfingEngine.startSurfing(resetCounters = false)
               }
+              ensureServiceProxyActive()
+              startWebViewHeartbeat()
               startSurfSupervisor()
               scheduleWatchdog(this@AutomationForegroundService, 30_000L)
             } else {
-              engine.log(LogLevel.STATE, "Service stopped: no active persisted run remaining")
+              isServiceRunning = false
+              engine.log(
+                LogLevel.WARN,
+                "[ENGINE STOP REASON] Service watchdog resume found no valid persisted session remaining",
+              )
+              stopWebViewHeartbeat()
+              detachServiceOverlay()
               cancelWatchdog(this@AutomationForegroundService)
               releaseLocks()
               stopForeground(STOP_FOREGROUND_REMOVE)
@@ -215,8 +293,28 @@ class AutomationForegroundService : Service() {
     return START_STICKY
   }
 
+  private fun ensureServiceProxyActive() {
+    serviceScope.launch {
+      val cfg = proxyManager.currentConfig.value
+      if (cfg.enabled && (proxyManager.isLeakProtectionBlocking() || !proxyManager.proxyHealthy.value)) {
+        runCatching { proxyManager.applyProxyConfig(cfg) }
+      }
+    }
+  }
+
   private fun startForegroundCompat(notification: Notification) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      val okCombined =
+        runCatching {
+          startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+              ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+          )
+        }
+      if (okCombined.isSuccess) return
+
       val okSpecial =
         runCatching {
           startForeground(
@@ -281,7 +379,10 @@ class AutomationForegroundService : Service() {
       },
       onCompleted = {
         isExplicitStop = true
-        engine.log(LogLevel.STATE, "Service stopped: selected automation timer completed")
+        isServiceRunning = false
+        engine.log(LogLevel.WARN, "[ENGINE STOP REASON] Selected automation duration timer completed")
+        stopWebViewHeartbeat()
+        detachServiceOverlay()
         surfSupervisorJob?.cancel()
         surfSupervisorJob = null
         gatekeeper.stopServiceMonitoring()
@@ -310,6 +411,111 @@ class AutomationForegroundService : Service() {
     }
   }
 
+  private fun startWebViewHeartbeat() {
+    mainHandler.post {
+      if (isExplicitStop || !engine.isSessionActive()) return@post
+      webViewManager.heartbeatResumeAllWebViews()
+      if (!isHeartbeatRunning) {
+        isHeartbeatRunning = true
+        mainHandler.removeCallbacks(webViewHeartbeatRunnable)
+        mainHandler.postDelayed(webViewHeartbeatRunnable, HEARTBEAT_INTERVAL_MS)
+      }
+    }
+  }
+
+  private fun stopWebViewHeartbeat() {
+    isHeartbeatRunning = false
+    mainHandler.removeCallbacks(webViewHeartbeatRunnable)
+  }
+
+  private fun attachServiceOverlay() {
+    mainHandler.post {
+      if (isExplicitStop || !engine.isSessionActive()) return@post
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+        return@post
+      }
+      val wm = overlayWindowManager ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+      if (wm == null) return@post
+      overlayWindowManager = wm
+      val (screenW, screenH) = resolveFullScreenViewportPx(wm)
+
+      val existingWrapper = overlayWrapper
+      if (existingWrapper != null && existingWrapper.isAttachedToWindow) {
+        webViewManager.attachContainerToServiceOverlay(existingWrapper, screenW, screenH)
+        return@post
+      }
+
+      val wrapper = OverlayHostFrameLayout(applicationContext, screenW, screenH)
+      val windowType =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+          @Suppress("DEPRECATION")
+          WindowManager.LayoutParams.TYPE_PHONE
+        }
+      val lp =
+        WindowManager.LayoutParams(
+          1,
+          1,
+          windowType,
+          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+          PixelFormat.TRANSLUCENT,
+        ).apply {
+          gravity = Gravity.TOP or Gravity.START
+          x = 0
+          y = 0
+        }
+
+      val added =
+        runCatching {
+          wm.addView(wrapper, lp)
+          true
+        }.getOrDefault(false)
+
+      if (added) {
+        overlayWrapper = wrapper
+        webViewManager.attachContainerToServiceOverlay(wrapper, screenW, screenH)
+        engine.log(LogLevel.STATE, "Service full-viewport 1px overlay active (${screenW}x${screenH})")
+      }
+    }
+  }
+
+  private fun detachServiceOverlay() {
+    val detachBlock = {
+      val wrapper = overlayWrapper
+      overlayWrapper = null
+      webViewManager.detachContainerFromServiceOverlay(wrapper)
+      if (wrapper != null) {
+        runCatching {
+          val wm = overlayWindowManager ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+          if (wrapper.isAttachedToWindow) {
+            wm?.removeViewImmediate(wrapper)
+          }
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      detachBlock()
+    } else {
+      mainHandler.post(detachBlock)
+    }
+  }
+
+  private fun resolveFullScreenViewportPx(wm: WindowManager): Pair<Int, Int> {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val bounds = wm.currentWindowMetrics.bounds
+      return bounds.width().coerceAtLeast(1080) to bounds.height().coerceAtLeast(1920)
+    }
+    val dm = DisplayMetrics()
+    @Suppress("DEPRECATION")
+    wm.defaultDisplay?.getRealMetrics(dm)
+    val w = dm.widthPixels.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1080)
+    val h = dm.heightPixels.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1920)
+    return w to h
+  }
+
   private fun startSurfSupervisor() {
     if (surfSupervisorJob?.isActive == true) return
     surfSupervisorJob =
@@ -334,7 +540,10 @@ class AutomationForegroundService : Service() {
 
   private fun stopDueToGateEvent(title: String, body: String) {
     isExplicitStop = true
-    engine.log(LogLevel.WARN, "Service stopped: $title — $body")
+    isServiceRunning = false
+    engine.log(LogLevel.WARN, "[ENGINE STOP REASON] Gatekeeper ($title): $body")
+    stopWebViewHeartbeat()
+    detachServiceOverlay()
     surfSupervisorJob?.cancel()
     surfSupervisorJob = null
     gatekeeper.stopServiceMonitoring()
@@ -375,6 +584,8 @@ class AutomationForegroundService : Service() {
     if (!isExplicitStop && engine.isSessionActive()) {
       acquireLocks()
       webViewManager.setBackgroundKeepAlive(true)
+      attachServiceOverlay()
+      startWebViewHeartbeat()
       scheduleWatchdog(this, 1_500L)
     }
     super.onTaskRemoved(rootIntent)
@@ -389,6 +600,9 @@ class AutomationForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    isServiceRunning = false
+    stopWebViewHeartbeat()
+    detachServiceOverlay()
     if (!isExplicitStop && engine.isSessionActive()) {
       engine.log(LogLevel.WARN, "Service destroyed while active -> rescheduling watchdog")
       scheduleWatchdog(this, 1_500L)
@@ -411,6 +625,39 @@ class AutomationForegroundService : Service() {
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
+
+  private class OverlayHostFrameLayout(
+    context: Context,
+    private val viewportWidthPx: Int,
+    private val viewportHeightPx: Int,
+  ) : FrameLayout(context) {
+    init {
+      clipChildren = true
+      clipToPadding = true
+      setWillNotDraw(true)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+      val childWidthSpec = MeasureSpec.makeMeasureSpec(viewportWidthPx, MeasureSpec.EXACTLY)
+      val childHeightSpec = MeasureSpec.makeMeasureSpec(viewportHeightPx, MeasureSpec.EXACTLY)
+      for (i in 0 until childCount) {
+        val child = getChildAt(i)
+        if (child.visibility != GONE) {
+          child.measure(childWidthSpec, childHeightSpec)
+        }
+      }
+      setMeasuredDimension(1, 1)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+      for (i in 0 until childCount) {
+        val child = getChildAt(i)
+        if (child.visibility != GONE) {
+          child.layout(0, 0, viewportWidthPx, viewportHeightPx)
+        }
+      }
+    }
+  }
 
   private fun acquireLocks() {
     runCatching {
@@ -577,46 +824,62 @@ class AutomationForegroundService : Service() {
     const val NOTIFICATION_ID = 4041
     const val WATCHDOG_REQ_CODE = 4042
     private const val MIN_NOTIFY_INTERVAL_MS = 2_000L
+    private const val HEARTBEAT_INTERVAL_MS = 2_000L
     const val ACTION_START = "com.example.action.START_ENGINE"
     const val ACTION_STOP = "com.example.action.STOP_ENGINE"
     const val ACTION_WATCHDOG_RESUME = "com.example.action.WATCHDOG_RESUME"
     const val ACTION_SYNC_SURF = "com.example.action.SYNC_SURF"
     const val ACTION_MUTE_CAPTCHA = "com.example.action.MUTE_CAPTCHA"
+    const val ACTION_APP_BACKGROUNDED = "com.example.action.APP_BACKGROUNDED"
+    const val ACTION_APP_FOREGROUNDED = "com.example.action.APP_FOREGROUNDED"
+    const val EXTRA_STOP_REASON = "extra_stop_reason"
+
+    @Volatile var isServiceRunning: Boolean = false
+      private set
 
     fun start(context: Context) {
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_START
       }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        context.startForegroundService(intent)
-      } else {
-        context.startService(intent)
-      }
+      ContextCompat.startForegroundService(context, intent)
     }
 
     fun syncSurf(context: Context) {
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_SYNC_SURF
       }
-      context.startService(intent)
+      runCatching { context.startService(intent) }
+    }
+
+    fun onAppBackgrounded(context: Context) {
+      if (!isServiceRunning) return
+      val intent = Intent(context, AutomationForegroundService::class.java).apply {
+        action = ACTION_APP_BACKGROUNDED
+      }
+      runCatching { ContextCompat.startForegroundService(context, intent) }
+    }
+
+    fun onAppForegrounded(context: Context) {
+      if (!isServiceRunning) return
+      val intent = Intent(context, AutomationForegroundService::class.java).apply {
+        action = ACTION_APP_FOREGROUNDED
+      }
+      runCatching { context.startService(intent) }
     }
 
     fun resumeFromWatchdog(context: Context) {
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_WATCHDOG_RESUME
       }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        context.startForegroundService(intent)
-      } else {
-        context.startService(intent)
-      }
+      ContextCompat.startForegroundService(context, intent)
     }
 
-    fun stop(context: Context) {
+    fun stop(context: Context, reason: String = "User pressed Stop") {
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_STOP
+        putExtra(EXTRA_STOP_REASON, reason)
       }
-      context.startService(intent)
+      runCatching { context.startService(intent) }
     }
 
     fun scheduleWatchdog(context: Context, delayMs: Long) {

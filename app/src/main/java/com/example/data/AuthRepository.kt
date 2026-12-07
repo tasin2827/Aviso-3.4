@@ -25,6 +25,15 @@ import kotlinx.coroutines.withContext
 class AuthRepository(
   private val appContext: Context,
 ) {
+  data class ServerAccountGuardSnapshot(
+    val exists: Boolean,
+    val boundDeviceId: String,
+    val activeDeviceId: String,
+    val activeSessionToken: String,
+    val planType: String,
+    val expiresAtMs: Long,
+  )
+
   companion object {
     const val DEVICE_LOCK_DENIED_MESSAGE =
       "Access Denied: This email is permanently locked to another device. You cannot use it on this phone."
@@ -274,6 +283,49 @@ class AuthRepository(
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.CREATE, path)
       throw e
+    }
+  }
+
+  suspend fun fetchServerAccountGuardSnapshot(uid: String): Result<ServerAccountGuardSnapshot> {
+    val docRef = db.collection("users").document(uid)
+    return try {
+      val doc = docRef.get(Source.SERVER).awaitTask()
+      if (!doc.exists()) {
+        return Result.success(
+          ServerAccountGuardSnapshot(
+            exists = false,
+            boundDeviceId = "",
+            activeDeviceId = "",
+            activeSessionToken = "",
+            planType = "none",
+            expiresAtMs = 0L,
+          )
+        )
+      }
+      val bound = doc.getString("boundDeviceId")?.trim().orEmpty()
+      val active = doc.getString("activeDeviceId")?.trim().orEmpty()
+      val token = doc.getString("activeSessionToken")?.trim().orEmpty()
+      val plan = doc.getString("planType")?.trim().orEmpty()
+      val expMs =
+        when (val raw = doc.get("expiresAt")) {
+          is com.google.firebase.Timestamp -> raw.toDate().time
+          is Number -> raw.toLong()
+          else -> 0L
+        }
+      Result.success(
+        ServerAccountGuardSnapshot(
+          exists = true,
+          boundDeviceId = bound,
+          activeDeviceId = active,
+          activeSessionToken = token,
+          planType = plan,
+          expiresAtMs = expMs,
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.failure(e)
     }
   }
 

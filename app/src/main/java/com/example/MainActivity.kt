@@ -1,9 +1,14 @@
 package com.example
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -42,9 +47,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -87,6 +94,7 @@ import com.example.data.SubscriptionGatekeeper
 import com.example.model.AuthGateState
 import com.example.model.MainNavTab
 import com.example.security.DeviceSecurityHelper
+import com.example.service.AutomationForegroundService
 import com.example.ui.MainViewModel
 import com.example.ui.SubscriptionViewModel
 import com.example.ui.components.CyberAppBackground
@@ -99,6 +107,7 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ProxySettingsScreen
 import com.example.ui.screens.SubscriptionScreen
 import com.example.ui.theme.CyberAccent
+import com.example.ui.theme.CyberAmber
 import com.example.ui.theme.CyberLavenderBorder
 import com.example.ui.theme.CyberPrimary
 import com.example.ui.theme.CyberRose
@@ -115,11 +124,14 @@ class MainActivity : ComponentActivity() {
   private lateinit var subscriptionViewModel: SubscriptionViewModel
 
   private var isCloneBlocked by mutableStateOf(false)
+  private var isOverlayGranted by mutableStateOf(true)
+  private var isBatteryIgnored by mutableStateOf(true)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     isCloneBlocked = DeviceSecurityHelper.isClonedEnvironment(this)
+    refreshBackgroundPermissions()
     try {
       viewModel = ViewModelProvider(this)[MainViewModel::class.java]
       subscriptionViewModel = ViewModelProvider(
@@ -133,7 +145,7 @@ class MainActivity : ComponentActivity() {
       )[SubscriptionViewModel::class.java]
 
       if (isCloneBlocked) {
-        viewModel.stopEngine()
+        AutomationForegroundService.stop(this, "MainActivity onCreate: cloned environment blocked")
       }
 
       setContent {
@@ -144,6 +156,8 @@ class MainActivity : ComponentActivity() {
             AppGatekeeperHost(
               mainViewModel = viewModel,
               subscriptionViewModel = subscriptionViewModel,
+              isOverlayGranted = isOverlayGranted,
+              isBatteryIgnored = isBatteryIgnored,
             )
           }
         }
@@ -177,13 +191,17 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onStart() {
+    super.onStart()
+    AutomationForegroundService.onAppForegrounded(this)
+  }
+
   override fun onResume() {
     super.onResume()
+    refreshBackgroundPermissions()
     if (DeviceSecurityHelper.isClonedEnvironment(this)) {
       isCloneBlocked = true
-      if (::viewModel.isInitialized) {
-        viewModel.stopEngine()
-      }
+      AutomationForegroundService.stop(this, "MainActivity onResume: cloned environment blocked")
       return
     }
     if (::viewModel.isInitialized) {
@@ -192,6 +210,32 @@ class MainActivity : ComponentActivity() {
     if (::subscriptionViewModel.isInitialized) {
       subscriptionViewModel.onAppResumed()
     }
+  }
+
+  override fun onStop() {
+    val active =
+      AutomationForegroundService.isServiceRunning ||
+        (::viewModel.isInitialized && viewModel.uiState.value.isRunning)
+    if (!isChangingConfigurations && active) {
+      AutomationForegroundService.onAppBackgrounded(this)
+    }
+    super.onStop()
+  }
+
+  private fun refreshBackgroundPermissions() {
+    isOverlayGranted =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        Settings.canDrawOverlays(this)
+      } else {
+        true
+      }
+    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+    isBatteryIgnored =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
+        pm.isIgnoringBatteryOptimizations(packageName)
+      } else {
+        true
+      }
   }
 }
 
@@ -207,6 +251,8 @@ private enum class GateUiPhase {
 private fun AppGatekeeperHost(
   mainViewModel: MainViewModel,
   subscriptionViewModel: SubscriptionViewModel,
+  isOverlayGranted: Boolean,
+  isBatteryIgnored: Boolean,
 ) {
   val authState by subscriptionViewModel.authState.collectAsStateWithLifecycle()
   val formState by subscriptionViewModel.authFormState.collectAsStateWithLifecycle()
@@ -279,6 +325,7 @@ private fun AppGatekeeperHost(
                 }
               }
               GateUiPhase.SUBSCRIPTION -> {
+                val context = LocalContext.current
                 SubscriptionScreen(
                   userEmail = auth.email,
                   state = gateState,
@@ -289,12 +336,15 @@ private fun AppGatekeeperHost(
                   onConsumeSnackbar = subscriptionViewModel::consumeSnackbar,
                   onDismissExpiredNotice = subscriptionViewModel::clearExpiredNotice,
                   onLogout = {
-                    subscriptionViewModel.logout { mainViewModel.stopEngine() }
+                    subscriptionViewModel.logout {
+                      AutomationForegroundService.stop(context, "User logged out from subscription screen")
+                    }
                   },
                   onScreenOpened = subscriptionViewModel::refreshPackagesSilent,
                 )
               }
               GateUiPhase.MAIN_APP -> {
+                val context = LocalContext.current
                 val planText =
                   SubscriptionGatekeeper.formatRemainingCompact(
                     ms = gateState.remainingMs,
@@ -303,8 +353,12 @@ private fun AppGatekeeperHost(
                 AvisoPulseRoot(
                   viewModel = mainViewModel,
                   planStatusText = planText,
+                  isOverlayGranted = isOverlayGranted,
+                  isBatteryIgnored = isBatteryIgnored,
                   onLogout = {
-                    subscriptionViewModel.logout { mainViewModel.stopEngine() }
+                    subscriptionViewModel.logout {
+                      AutomationForegroundService.stop(context, "User logged out from dashboard")
+                    }
                   },
                 )
               }
@@ -321,6 +375,8 @@ private fun AppGatekeeperHost(
 private fun AvisoPulseRoot(
   viewModel: MainViewModel,
   planStatusText: String,
+  isOverlayGranted: Boolean,
+  isBatteryIgnored: Boolean,
   onLogout: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -350,6 +406,17 @@ private fun AvisoPulseRoot(
     }
   }
 
+  fun launchOverlayPermissionSettings() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      val intent =
+        Intent(
+          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+          Uri.parse("package:${context.packageName}"),
+        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+      runCatching { context.startActivity(intent) }
+    }
+  }
+
   fun handleStartEngineClick() {
     if (
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -367,6 +434,15 @@ private fun AvisoPulseRoot(
 
   if (selectedTab != MainNavTab.DASHBOARD && !state.isFullscreenWeb) {
     BackHandler { viewModel.selectTab(MainNavTab.DASHBOARD) }
+  }
+
+  BackHandler(
+    enabled =
+      selectedTab == MainNavTab.DASHBOARD &&
+        !state.isFullscreenWeb &&
+        (state.isRunning || AutomationForegroundService.isServiceRunning),
+  ) {
+    (context as? ComponentActivity)?.moveTaskToBack(true)
   }
 
   val navIcons =
@@ -423,8 +499,11 @@ private fun AvisoPulseRoot(
                 state = state,
                 viewModel = viewModel,
                 planStatusText = planStatusText,
+                isOverlayGranted = isOverlayGranted,
+                isBatteryIgnored = isBatteryIgnored,
                 onLogout = onLogout,
                 onStartEngine = ::handleStartEngineClick,
+                onRequestOverlayPermission = ::launchOverlayPermissionSettings,
                 onRequestBatteryBypass = ::launchBatteryOptimizationSettings,
                 modifier = Modifier.widthIn(max = 760.dp),
               )
@@ -450,8 +529,11 @@ private fun AvisoPulseRoot(
             state = state,
             viewModel = viewModel,
             planStatusText = planStatusText,
+            isOverlayGranted = isOverlayGranted,
+            isBatteryIgnored = isBatteryIgnored,
             onLogout = onLogout,
             onStartEngine = ::handleStartEngineClick,
+            onRequestOverlayPermission = ::launchOverlayPermissionSettings,
             onRequestBatteryBypass = ::launchBatteryOptimizationSettings,
             modifier = Modifier.padding(innerPadding),
           )
@@ -623,8 +705,11 @@ private fun ScreenHost(
   state: com.example.model.AutomationUiState,
   viewModel: MainViewModel,
   planStatusText: String,
+  isOverlayGranted: Boolean,
+  isBatteryIgnored: Boolean,
   onLogout: () -> Unit,
   onStartEngine: () -> Unit,
+  onRequestOverlayPermission: () -> Unit,
   onRequestBatteryBypass: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -638,22 +723,32 @@ private fun ScreenHost(
   ) { tab ->
     when (tab) {
       MainNavTab.DASHBOARD -> {
-        DashboardScreen(
-          state = state,
-          onSelectDuration = viewModel::selectDuration,
-          onSelectTaskMode = viewModel::setTaskMode,
-          onToggleSurf = viewModel::setSurfEnabled,
-          onGoToCaptchaTab = viewModel::goToCaptchaTab,
-          onSilenceCaptcha = viewModel::silenceCaptchaAlert,
-          onResumeFromCaptcha = viewModel::resumeFromCaptcha,
-          onStartEngine = onStartEngine,
-          onStopEngine = viewModel::stopEngine,
-          onRequestBatteryBypass = onRequestBatteryBypass,
-          onOpenLoginWebTab = viewModel::openLiveWebTab1,
-          modifier = Modifier.fillMaxSize(),
-          planStatusText = planStatusText,
-          onLogout = onLogout,
-        )
+        Column(modifier = Modifier.fillMaxSize()) {
+          if (!isOverlayGranted || !isBatteryIgnored) {
+            BackgroundPermissionWarningPill(
+              needsOverlay = !isOverlayGranted,
+              needsBattery = !isBatteryIgnored,
+              onGrantOverlay = onRequestOverlayPermission,
+              onGrantBattery = onRequestBatteryBypass,
+            )
+          }
+          DashboardScreen(
+            state = state,
+            onSelectDuration = viewModel::selectDuration,
+            onSelectTaskMode = viewModel::setTaskMode,
+            onToggleSurf = viewModel::setSurfEnabled,
+            onGoToCaptchaTab = viewModel::goToCaptchaTab,
+            onSilenceCaptcha = viewModel::silenceCaptchaAlert,
+            onResumeFromCaptcha = viewModel::resumeFromCaptcha,
+            onStartEngine = onStartEngine,
+            onStopEngine = viewModel::stopEngine,
+            onRequestBatteryBypass = onRequestBatteryBypass,
+            onOpenLoginWebTab = viewModel::openLiveWebTab1,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            planStatusText = planStatusText,
+            onLogout = onLogout,
+          )
+        }
       }
       MainNavTab.AUTOMATION -> {
         AutomationScreen(
@@ -691,6 +786,99 @@ private fun ScreenHost(
           onClearCookies = viewModel::clearCookiesAndResetSession,
           modifier = Modifier.fillMaxSize(),
         )
+      }
+    }
+  }
+}
+
+@Composable
+private fun BackgroundPermissionWarningPill(
+  needsOverlay: Boolean,
+  needsBattery: Boolean,
+  onGrantOverlay: () -> Unit,
+  onGrantBattery: () -> Unit,
+) {
+  Surface(
+    color = CyberAmber.copy(alpha = 0.14f),
+    border = BorderStroke(1.dp, CyberAmber.copy(alpha = 0.55f)),
+    shape = RoundedCornerShape(14.dp),
+    modifier =
+      Modifier.fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 6.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Filled.Warning,
+        contentDescription = "Background permission warning",
+        tint = CyberAmber,
+        modifier = Modifier.size(18.dp),
+      )
+      Text(
+        text =
+          when {
+            needsOverlay && needsBattery -> "Allow Overlay & Battery bypass for 24/7 speed"
+            needsOverlay -> "Allow Display Over Apps for full-speed background"
+            else -> "Disable Battery Optimization for 24/7 background"
+          },
+        color = CyberTextPrimary,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier.weight(1f),
+      )
+      if (needsOverlay) {
+        Surface(
+          color = CyberAmber.copy(alpha = 0.24f),
+          border = BorderStroke(1.dp, CyberAmber),
+          shape = RoundedCornerShape(10.dp),
+          modifier =
+            Modifier.minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(10.dp))
+              .clickable(onClick = onGrantOverlay)
+              .testTag("grant_overlay_pill_button"),
+        ) {
+          Text(
+            text = "Overlay",
+            color = CyberTextPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+          )
+        }
+      }
+      if (needsBattery) {
+        Surface(
+          color = CyberAccent.copy(alpha = 0.22f),
+          border = BorderStroke(1.dp, CyberAccent),
+          shape = RoundedCornerShape(10.dp),
+          modifier =
+            Modifier.minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(10.dp))
+              .clickable(onClick = onGrantBattery)
+              .testTag("grant_battery_pill_button"),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.BatteryChargingFull,
+              contentDescription = "Allow battery bypass",
+              tint = CyberAccent,
+              modifier = Modifier.size(14.dp),
+            )
+            Text(
+              text = "Battery",
+              color = CyberTextPrimary,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        }
       }
     }
   }

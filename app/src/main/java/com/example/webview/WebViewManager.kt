@@ -190,6 +190,19 @@ class WebViewManager(
   @Volatile private var lastRoutedSurfUrl: String = ""
   @Volatile private var lastRoutedSurfMs: Long = 0L
 
+  private var _persistentWebContainer: FrameLayout? = null
+  val persistentWebContainer: FrameLayout
+    get() {
+      val existing = _persistentWebContainer
+      if (existing != null) return existing
+      val created = FrameLayout(appContext).apply { setBackgroundColor(Color.WHITE) }
+      _persistentWebContainer = created
+      return created
+    }
+
+  @Volatile private var activeUiHostFrame: FrameLayout? = null
+  @Volatile private var activeOverlayWrapper: FrameLayout? = null
+
   private inner class BackgroundSafeWebView(
     context: Context,
     private val keepVisibleInBackground: () -> Boolean,
@@ -580,7 +593,7 @@ class WebViewManager(
           isSurf && isMain -> surfMainWebView
           else -> surfViewerWebView
         }
-    val parentContainer = target.parent as? ViewGroup
+    val parentContainer = (target.parent as? ViewGroup) ?: _persistentWebContainer
     val wrapper =
       when {
         !isSurf && isMain -> mainContextWrapper
@@ -870,7 +883,7 @@ class WebViewManager(
           // Hand the WebViewTransport directly to a fresh Surf Viewer WebView so
           // window.opener, Referer, POST bodies, redirects, and one-time tokens stay intact.
           val oldViewer = _surfViewerWebView
-          val parentContainer = oldViewer?.parent as? ViewGroup
+          val parentContainer = (oldViewer?.parent as? ViewGroup) ?: _persistentWebContainer
           val newViewer = BackgroundSafeWebView(surfViewerContextWrapper) { keepBackgroundExecutionAlive }
           configureWebView(newViewer, isMain = false, isSurf = true)
           view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
@@ -933,7 +946,7 @@ class WebViewManager(
           // Hand the WebViewTransport directly to a fresh Tab 2 Viewer WebView so
           // window.opener, Referer, POST bodies, redirects, and autoplay work even with screen off.
           val oldViewer = _viewerWebView
-          val parentContainer = oldViewer?.parent as? ViewGroup
+          val parentContainer = (oldViewer?.parent as? ViewGroup) ?: _persistentWebContainer
           val newViewer = BackgroundSafeWebView(viewerContextWrapper) { keepBackgroundExecutionAlive }
           configureWebView(newViewer, isMain = false, isSurf = false)
           view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
@@ -994,7 +1007,7 @@ class WebViewManager(
           return false
         }
         val oldViewer = _viewerWebView
-        val parentContainer = oldViewer?.parent as? ViewGroup
+        val parentContainer = (oldViewer?.parent as? ViewGroup) ?: _persistentWebContainer
         val newViewer = BackgroundSafeWebView(viewerContextWrapper) { keepBackgroundExecutionAlive }
         configureWebView(newViewer, isMain = false, isSurf = false)
         view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
@@ -1085,7 +1098,11 @@ class WebViewManager(
     }
   }
 
-  fun syncPersistentContainer(activeTab: Int, container: FrameLayout, uiContext: Context) {
+  private fun ensureAllWebViewsMountedIn(
+    container: FrameLayout,
+    activeTab: Int,
+    uiContext: Context,
+  ) {
     val safeActive = activeTab.coerceIn(0, 3)
     val expectedViews = setOf(mainWebView, viewerWebView, surfMainWebView, surfViewerWebView)
     for (i in container.childCount - 1 downTo 0) {
@@ -1099,7 +1116,7 @@ class WebViewManager(
       val wrapper = wrapperForTab(idx)
       wrapper.baseContext = uiContext
       if (webView.parent !== container) {
-        (webView.parent as? ViewGroup)?.removeView(webView)
+        runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
         container.addView(
           webView,
           FrameLayout.LayoutParams(
@@ -1117,23 +1134,117 @@ class WebViewManager(
     if (container.childCount == 0 || container.getChildAt(container.childCount - 1) !== activeWebView) {
       container.bringChildToFront(activeWebView)
     }
+  }
+
+  fun syncPersistentContainer(activeTab: Int, container: FrameLayout, uiContext: Context) {
+    activeUiHostFrame = container
+    val hostContainer = persistentWebContainer
+    ensureAllWebViewsMountedIn(hostContainer, activeTab, uiContext)
+    if (hostContainer.parent !== container) {
+      runCatching { (hostContainer.parent as? ViewGroup)?.removeView(hostContainer) }
+      container.addView(
+        hostContainer,
+        FrameLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        ),
+      )
+    }
     ensureActiveTimers()
   }
 
   fun detachPersistentContainer(container: FrameLayout) {
-    for (idx in 0..3) {
-      val webView = webViewForTab(idx)
-      val wrapper = wrapperForTab(idx)
-      if (webView.parent === container) {
-        container.removeView(webView)
+    if (activeUiHostFrame === container) {
+      activeUiHostFrame = null
+    }
+    val hostContainer = _persistentWebContainer
+    if (hostContainer != null && hostContainer.parent === container) {
+      runCatching { container.removeView(hostContainer) }
+    }
+    if (activeOverlayWrapper == null) {
+      for (idx in 0..3) {
+        val webView = webViewForTab(idx)
+        val wrapper = wrapperForTab(idx)
+        wrapper.baseContext = appContext
+        webView.visibility = View.VISIBLE
+        ensureOffscreenLayout(webView)
       }
-      wrapper.baseContext = appContext
-      webView.visibility = View.VISIBLE
-      webView.alpha = 1f
-      ensureOffscreenLayout(webView)
     }
     // CRITICAL: NEVER call webView.onPause() or webView.pauseTimers()
     resumeTimersOnly()
+  }
+
+  fun attachContainerToServiceOverlay(
+    overlayWrapper: FrameLayout,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+  ) {
+    activeOverlayWrapper = overlayWrapper
+    val hostContainer = persistentWebContainer
+    ensureAllWebViewsMountedIn(hostContainer, _activeLiveWebTab.value, appContext)
+    val safeW = screenWidthPx.coerceAtLeast(1080)
+    val safeH = screenHeightPx.coerceAtLeast(1920)
+    if (hostContainer.parent !== overlayWrapper) {
+      runCatching { (hostContainer.parent as? ViewGroup)?.removeView(hostContainer) }
+      overlayWrapper.addView(
+        hostContainer,
+        FrameLayout.LayoutParams(safeW, safeH),
+      )
+    } else {
+      hostContainer.layoutParams = FrameLayout.LayoutParams(safeW, safeH)
+    }
+    heartbeatResumeAllWebViews()
+  }
+
+  fun detachContainerFromServiceOverlay(overlayWrapper: FrameLayout?) {
+    if (activeOverlayWrapper === overlayWrapper || overlayWrapper == null) {
+      activeOverlayWrapper = null
+    }
+    val hostContainer = _persistentWebContainer ?: return
+    if (overlayWrapper == null || hostContainer.parent === overlayWrapper) {
+      runCatching { (hostContainer.parent as? ViewGroup)?.removeView(hostContainer) }
+    }
+    val uiHost = activeUiHostFrame
+    if (uiHost != null && uiHost.isAttachedToWindow) {
+      ensureAllWebViewsMountedIn(hostContainer, _activeLiveWebTab.value, uiHost.context)
+      runCatching { (hostContainer.parent as? ViewGroup)?.removeView(hostContainer) }
+      uiHost.addView(
+        hostContainer,
+        FrameLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        ),
+      )
+    } else {
+      hostContainer.layoutParams =
+        FrameLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+    }
+    resumeTimersOnly()
+  }
+
+  fun heartbeatResumeAllWebViews() {
+    val views = listOf(_mainWebView, _viewerWebView, _surfMainWebView, _surfViewerWebView)
+    val runBlock = {
+      views.forEach { wv ->
+        if (wv != null) {
+          runCatching {
+            if (keepBackgroundExecutionAlive) {
+              (wv as? BackgroundSafeWebView)?.forceVisibleKeepAlive()
+            }
+            wv.onResume()
+            wv.resumeTimers()
+          }
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      runBlock()
+    } else {
+      mainHandler.post(runBlock)
+    }
   }
 
   fun attachToContainer(tabIndex: Int, container: FrameLayout, uiContext: Context) {
@@ -1141,15 +1252,7 @@ class WebViewManager(
   }
 
   fun detachFromContainer(tabIndex: Int, container: FrameLayout) {
-    val webView = webViewForTab(tabIndex)
-    val wrapper = wrapperForTab(tabIndex)
-    if (webView.parent === container) {
-      container.removeView(webView)
-    }
-    wrapper.baseContext = appContext
-    ensureOffscreenLayout(webView)
-    // CRITICAL: NEVER call webView.onPause() or webView.pauseTimers()
-    resumeTimersOnly()
+    detachPersistentContainer(container)
   }
 
   fun ensureActiveTimers() {

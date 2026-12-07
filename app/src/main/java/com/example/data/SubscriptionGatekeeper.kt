@@ -247,6 +247,7 @@ class SubscriptionGatekeeper(
   private suspend fun handleProfileSnapshot(uid: String, profile: UserProfile?) {
     if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
       val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
+      onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.handleProfileSnapshot: $reason")
       onStopEngineDueToDeviceKick?.invoke(reason)
       _gateState.update {
         it.copy(
@@ -271,12 +272,40 @@ class SubscriptionGatekeeper(
     if (profile != null &&
       ((effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) || tokenMismatch)
     ) {
+      // Never act on cached/partial offline snapshot metadata; verify directly against Source.SERVER first.
+      val serverCheck =
+        withContext(Dispatchers.IO) {
+          withTimeoutOrNull(5_000L) {
+            authRepository.fetchServerAccountGuardSnapshot(uid)
+          }
+        }
+      if (serverCheck == null || serverCheck.isFailure) {
+        onLogDiagnostic?.invoke(
+          "Background profile snapshot mismatch ignored: Source.SERVER unavailable (${serverCheck?.exceptionOrNull()?.message ?: "timeout"})"
+        )
+        return
+      }
+      val serverSnap = serverCheck.getOrThrow()
+      val serverBound = serverSnap.boundDeviceId.takeIf { it.isNotBlank() }
+        ?: serverSnap.activeDeviceId.takeIf { it.isNotBlank() }
+      val confirmedDeviceMismatch =
+        serverSnap.exists && serverBound != null && serverBound != localDeviceId
+      val confirmedTokenMismatch =
+        serverSnap.exists &&
+          !expectedSessionToken.isNullOrBlank() &&
+          serverSnap.activeSessionToken.isNotBlank() &&
+          serverSnap.activeSessionToken != expectedSessionToken
+      if (!confirmedDeviceMismatch && !confirmedTokenMismatch) {
+        onLogDiagnostic?.invoke("Cached profile snapshot differed from Source.SERVER -> keeping session active")
+        return
+      }
       val reason =
-        if (effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) {
+        if (confirmedDeviceMismatch) {
           AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
         } else {
           "Session expired: account opened in another session."
         }
+      onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.handleProfileSnapshot: $reason")
       onStopEngineDueToDeviceKick?.invoke(reason)
       _gateState.update {
         it.copy(
@@ -290,13 +319,19 @@ class SubscriptionGatekeeper(
     }
 
     if ((subscriptionRepository.currentTrueServerTimeMs() ?: 0L) <= 0L) {
-      subscriptionRepository.syncServerTime(uid)
+      runCatching {
+        withContext(Dispatchers.IO) {
+          withTimeoutOrNull(4_500L) {
+            subscriptionRepository.syncServerTime(uid)
+          }
+        }
+      }
     }
 
     _gateState.update { cur ->
       cur.copy(
         isLoading = false,
-        userProfile = profile,
+        userProfile = profile ?: cur.userProfile,
         serverTimeSynced = (subscriptionRepository.currentTrueServerTimeMs() ?: 0L) > 0L,
       )
     }
@@ -426,7 +461,7 @@ class SubscriptionGatekeeper(
 
     if (justExpired) {
       onLogDiagnostic?.invoke(
-        "Subscription expired (serverNowMs=$trueNowMs >= expiresAtMs=$verifiedExpiresAtMs)"
+        "[ENGINE STOP REASON] SubscriptionGatekeeper.recomputePlanWindow: serverNowMs=$trueNowMs >= expiresAtMs=$verifiedExpiresAtMs"
       )
       onStopEngineDueToPlanExpired?.invoke()
     }
@@ -483,7 +518,9 @@ class SubscriptionGatekeeper(
           try {
             val authUser = authRepository.currentUser()
             if (authUser == null) {
-              onLogDiagnostic?.invoke("Auth user became null during background monitor -> stopping engine")
+              onLogDiagnostic?.invoke(
+                "[ENGINE STOP REASON] SubscriptionGatekeeper.startServiceMonitoring: authUser is null"
+              )
               onStopEngineDueToDeviceKick?.invoke("Session signed out.")
               break
             }
@@ -500,6 +537,15 @@ class SubscriptionGatekeeper(
             }
             recomputePlanWindow()
 
+            if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
+              val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
+              onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.startServiceMonitoring: $reason")
+              onStopEngineDueToDeviceKick?.invoke(reason)
+              _gateState.update { it.copy(forceLogoutReason = reason, isPlanActive = false) }
+              authRepository.signOut()
+              break
+            }
+
             val cur = _gateState.value
             val profile = cur.userProfile
             val effectiveBoundDevice =
@@ -512,22 +558,38 @@ class SubscriptionGatekeeper(
                 profile.activeSessionToken.isNotBlank() &&
                 profile.activeSessionToken != expectedSessionToken
 
-            if (DeviceSecurityHelper.isClonedEnvironment(appContext) ||
-              (profile != null &&
-                ((effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) || tokenMismatch))
+            if (profile != null &&
+              ((effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId) || tokenMismatch)
             ) {
-              val reason =
-                when {
-                  DeviceSecurityHelper.isClonedEnvironment(appContext) -> DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
-                  effectiveBoundDevice != null && effectiveBoundDevice != localDeviceId ->
-                    AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
-                  else -> "Session expired: account opened in another session."
+              val serverCheck =
+                withContext(Dispatchers.IO) {
+                  withTimeoutOrNull(5_000L) {
+                    authRepository.fetchServerAccountGuardSnapshot(authUser.uid)
+                  }
                 }
-              onLogDiagnostic?.invoke("Device/session lock triggered: $reason")
-              onStopEngineDueToDeviceKick?.invoke(reason)
-              _gateState.update { it.copy(forceLogoutReason = reason, isPlanActive = false) }
-              authRepository.signOut()
-              break
+              val serverSnap = serverCheck?.getOrNull()
+              if (serverSnap != null && serverSnap.exists) {
+                val serverBound = serverSnap.boundDeviceId.takeIf { it.isNotBlank() }
+                  ?: serverSnap.activeDeviceId.takeIf { it.isNotBlank() }
+                val confirmedDeviceMismatch = serverBound != null && serverBound != localDeviceId
+                val confirmedTokenMismatch =
+                  !expectedSessionToken.isNullOrBlank() &&
+                    serverSnap.activeSessionToken.isNotBlank() &&
+                    serverSnap.activeSessionToken != expectedSessionToken
+                if (confirmedDeviceMismatch || confirmedTokenMismatch) {
+                  val reason =
+                    if (confirmedDeviceMismatch) {
+                      AuthRepository.DEVICE_LOCK_DENIED_MESSAGE
+                    } else {
+                      "Session expired: account opened in another session."
+                    }
+                  onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.startServiceMonitoring: $reason")
+                  onStopEngineDueToDeviceKick?.invoke(reason)
+                  _gateState.update { it.copy(forceLogoutReason = reason, isPlanActive = false) }
+                  authRepository.signOut()
+                  break
+                }
+              }
             }
 
             val trueServerNowMs = subscriptionRepository.currentTrueServerTimeMs() ?: 0L
@@ -535,20 +597,33 @@ class SubscriptionGatekeeper(
             val verifiedExpiresAtMs = computeVerifiedExpiresAtMs(gateSnapshot, trueServerNowMs)
             // Strict background stop rule:
             // NEVER stop on trueServerNowMs == 0L or transient errors; ONLY stop when BOTH
-            // trueServerNowMs > 0L AND verifiedExpiresAtMs > 0L AND trueServerNowMs >= verifiedExpiresAtMs.
+            // trueServerNowMs > 0L AND Source.SERVER verifies expiresAtMs > 0L && trueServerNowMs >= expiresAtMs.
             if (trueServerNowMs > 0L &&
               verifiedExpiresAtMs > 0L &&
               trueServerNowMs >= verifiedExpiresAtMs &&
               !gateSnapshot.isPlanActive
             ) {
-              onLogDiagnostic?.invoke(
-                "Plan expiry verified in background (serverNowMs=$trueServerNowMs >= expiresAtMs=$verifiedExpiresAtMs)"
-              )
-              _gateState.update {
-                it.copy(isPlanActive = false, remainingMs = 0L, expiredNoticePending = true)
+              val serverCheck =
+                withContext(Dispatchers.IO) {
+                  withTimeoutOrNull(5_000L) {
+                    authRepository.fetchServerAccountGuardSnapshot(authUser.uid)
+                  }
+                }
+              val serverSnap = serverCheck?.getOrNull()
+              val serverConfirmedExpired =
+                serverSnap != null &&
+                  serverSnap.exists &&
+                  (serverSnap.expiresAtMs <= 0L || trueServerNowMs >= serverSnap.expiresAtMs)
+              if (serverConfirmedExpired) {
+                onLogDiagnostic?.invoke(
+                  "[ENGINE STOP REASON] SubscriptionGatekeeper.startServiceMonitoring: verified server expiry (serverNowMs=$trueServerNowMs >= expiresAtMs=$verifiedExpiresAtMs)"
+                )
+                _gateState.update {
+                  it.copy(isPlanActive = false, remainingMs = 0L, expiredNoticePending = true)
+                }
+                onStopEngineDueToPlanExpired?.invoke()
+                break
               }
-              onStopEngineDueToPlanExpired?.invoke()
-              break
             }
           } catch (e: CancellationException) {
             throw e
