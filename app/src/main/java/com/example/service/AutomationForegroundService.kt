@@ -566,7 +566,7 @@ class AutomationForegroundService : Service() {
       val alertNotification =
         NotificationCompat.Builder(this, CHANNEL_ID)
           .setSmallIcon(android.R.drawable.ic_dialog_info)
-          .setContentTitle("Aviso Pro • $title")
+          .setContentTitle("Aviso Pulse • $title")
           .setContentText(body)
           .setAutoCancel(true)
           .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -767,11 +767,11 @@ class AutomationForegroundService : Service() {
     val title =
       when {
         captcha.isActive -> "⚠️ Captcha Detected ($typeStr) on $tabStr!"
-        state.status == EngineStatus.PAUSED_CAPTCHA -> "Aviso Pro • CAPTCHA PAUSED"
-        state.status == EngineStatus.PAUSED_LOGIN -> "Aviso Pro • LOGIN REQUIRED"
-        state.status == EngineStatus.PAUSED_NETWORK -> "Aviso Pro • NET RECOVERY"
-        state.status == EngineStatus.PAUSED_PROXY_LOCK -> "Aviso Pro • PROXY LOCKED"
-        else -> "Aviso Pro • $timerText"
+        state.status == EngineStatus.PAUSED_CAPTCHA -> "Aviso Pulse • CAPTCHA PAUSED"
+        state.status == EngineStatus.PAUSED_LOGIN -> "Aviso Pulse • LOGIN REQUIRED"
+        state.status == EngineStatus.PAUSED_NETWORK -> "Aviso Pulse • NET RECOVERY"
+        state.status == EngineStatus.PAUSED_PROXY_LOCK -> "Aviso Pulse • PROXY LOCKED"
+        else -> "Aviso Pulse • $timerText"
       }
 
     val contentLine =

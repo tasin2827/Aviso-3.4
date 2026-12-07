@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Aviso Pro"
+rootProject.name = "Aviso Pulse"
 
 include(":app")

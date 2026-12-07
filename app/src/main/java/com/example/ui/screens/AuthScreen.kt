@@ -117,7 +117,7 @@ fun CloneBlockedScreen(
             textAlign = TextAlign.Center,
           )
           Text(
-            text = "Install and run Aviso Pro directly from your primary device profile.",
+            text = "Install and run Aviso Pulse directly from your primary device profile.",
             style = MaterialTheme.typography.bodySmall,
             color = CyberTextSecondary,
             textAlign = TextAlign.Center,
@@ -177,7 +177,7 @@ fun AuthScreen(
             modifier = Modifier.size(18.dp),
           )
           Text(
-            text = "AVISO PRO",
+            text = "AVISO PULSE",
             fontFamily = JetBrainsMonoFontFamily,
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp,

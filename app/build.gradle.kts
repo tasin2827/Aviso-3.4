@@ -13,7 +13,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.avisopro.nxvqtr"
+    applicationId = "com.aistudio.avisopulse.mvkztp"
     minSdk = 24
     targetSdk = 36
     versionCode = 1

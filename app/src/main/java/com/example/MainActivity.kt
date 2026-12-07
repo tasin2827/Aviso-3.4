@@ -175,7 +175,7 @@ class MainActivity : ComponentActivity() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
-                Text("Aviso Pro • Startup Notice", color = CyberRose, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                Text("Aviso Pulse • Startup Notice", color = CyberRose, fontWeight = FontWeight.Bold, fontSize = 20.sp)
                 Text(e.localizedMessage ?: e.toString(), color = CyberTextPrimary, fontSize = 14.sp)
                 ShimmerGradientButton(
                   onClick = { recreate() },
@@ -554,7 +554,7 @@ private fun AvisoPulseRoot(
       },
       text = {
         Text(
-          "To prevent Android Doze from pausing WebView automation when the screen turns off, allow Aviso Pro to ignore battery optimizations.",
+          "To prevent Android Doze from pausing WebView automation when the screen turns off, allow Aviso Pulse to ignore battery optimizations.",
           color = CyberTextSecondary,
         )
       },
