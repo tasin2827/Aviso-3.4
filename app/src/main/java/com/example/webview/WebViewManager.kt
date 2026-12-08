@@ -240,6 +240,12 @@ class WebViewManager(
   @Volatile private var isSurfMainTabFakeHidden: Boolean = false
   @Volatile private var lastRoutedSurfUrl: String = ""
   @Volatile private var lastRoutedSurfMs: Long = 0L
+  @Volatile var isYouTubeWatchActive: Boolean = false
+    private set
+
+  fun setYouTubeWatchActive(active: Boolean) {
+    isYouTubeWatchActive = active
+  }
 
   private var _persistentWebContainer: FrameLayout? = null
   val persistentWebContainer: FrameLayout
@@ -849,6 +855,31 @@ class WebViewManager(
     return host == "aviso.bz" || host.endsWith(".aviso.bz")
   }
 
+  private fun isYouTubeAdRedirectUrl(url: String): Boolean {
+    val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase().orEmpty()
+    val path = uri.path?.lowercase().orEmpty()
+    if (host == "googleadservices.com" ||
+      host.endsWith(".googleadservices.com") ||
+      host == "doubleclick.net" ||
+      host.endsWith(".doubleclick.net") ||
+      host == "googlesyndication.com" ||
+      host.endsWith(".googlesyndication.com") ||
+      host.startsWith("adservice.google.")
+    ) {
+      return true
+    }
+    if (isYouTubeOrGoogleAuthUrl(url) &&
+      (path.startsWith("/redirect") ||
+        path.startsWith("/pagead") ||
+        path.startsWith("/aclk") ||
+        path.startsWith("/pcs/click"))
+    ) {
+      return true
+    }
+    return false
+  }
+
   private fun isAllowedOnSurfMain(url: String): Boolean {
     if (!isAvisoHost(url)) return false
     val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return false
@@ -878,6 +909,10 @@ class WebViewManager(
   private fun routeUrlToSurfViewer(targetUrl: String) {
     if (targetUrl.isBlank() || targetUrl == "about:blank") return
     val resolvedUrl = resolveExternalSchemeToWebUrl(targetUrl) ?: targetUrl
+    if (isYouTubeWatchActive && isYouTubeOrGoogleAuthUrl(resolvedUrl)) {
+      onLog(LogLevel.SURF_WARN, "Blocked YouTube URL in Surf Viewer while Watch Video is active: ${resolvedUrl.take(80)}")
+      return
+    }
     if (proxyManager.isLeakProtectionBlocking()) {
       onLog(LogLevel.PROXY, "Blocked Surf Viewer navigation to prevent IP leak: $resolvedUrl")
       return
@@ -928,6 +963,19 @@ class WebViewManager(
       if (proxyManager.isLeakProtectionBlocking()) {
         onLog(LogLevel.PROXY, "Blocked navigation to prevent IP leak: $url")
         return true
+      }
+      if (isSurf && isYouTubeWatchActive && isYouTubeOrGoogleAuthUrl(url)) {
+        onLog(LogLevel.SURF_WARN, "Blocked YouTube navigation in Surf while Watch Video is active: ${url.take(80)}")
+        return true
+      }
+      if (!isMain && !isSurf && isYouTubeWatchActive) {
+        val viewerAlreadyOnYt = isYouTubeOrGoogleAuthUrl(_viewerUrl.value)
+        val isAdClickthrough = isYouTubeAdRedirectUrl(url)
+        val leavesYouTubeToExternal = viewerAlreadyOnYt && !isYouTubeOrGoogleAuthUrl(url) && !isAvisoHost(url)
+        if (isAdClickthrough || leavesYouTubeToExternal) {
+          onLog(LogLevel.WARN, "[YT ISOLATION] Blocked advertiser/external link in Viewer: ${url.take(80)}")
+          return true
+        }
       }
       // Lock surfMainWebView strictly to aviso.bz/tasks-surf (plus login/auth):
       // route any external/advertiser/ajax-ser redirect cleanly to surfViewerWebView!
@@ -1096,6 +1144,10 @@ class WebViewManager(
 
         if (!isMain && !isSurf) {
           if (_activeLiveWebTab.value != 1 || _viewerUrl.value == "about:blank") {
+            return false
+          }
+          if (isYouTubeWatchActive && isYouTubeOrGoogleAuthUrl(_viewerUrl.value)) {
+            onLog(LogLevel.WARN, "[YT ISOLATION] Blocked popup in Viewer while watching YouTube video")
             return false
           }
           if (proxyManager.isLeakProtectionBlocking()) {

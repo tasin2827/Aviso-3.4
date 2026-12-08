@@ -150,14 +150,16 @@ object AvisoJsScripts {
 
         var isWrongYoutubeTab = href.indexOf('tab=lik') >= 0 ||
                                 href.indexOf('tab=sub') >= 0 ||
-                                href.indexOf('tab=dor') >= 0;
+                                href.indexOf('tab=dor') >= 0 ||
+                                (href.indexOf('tab=') >= 0 && href.indexOf('tab=all') < 0);
         if (!isWrongYoutubeTab && isYoutubeTasksPage && !is404 && !isLoginPage) {
-          var tabLinks = document.querySelectorAll('a, span, div, li');
+          var tabLinks = document.querySelectorAll('a, span, button');
           var hasAllTab = false;
           var allTabActive = false;
           var otherTabActive = false;
           for (var tl = 0; tl < tabLinks.length; tl++) {
             var tel = tabLinks[tl];
+            if (tel.querySelector && tel.querySelector('a')) continue;
             var ttRaw = (tel.textContent || '');
             if (!ttRaw || ttRaw.length > 36) continue;
             var ttFast = ttRaw.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -166,14 +168,14 @@ object AvisoJsScripts {
             if (!isAllTxt && !isOtherTxt) continue;
             var tr = tel.getBoundingClientRect();
             if (tr.width <= 0 || tr.height <= 0 || tr.height > 60) continue;
-            var tCls = (tel.className || '').toLowerCase();
-            var pCls = (tel.parentElement && tel.parentElement.className ? tel.parentElement.className : '').toLowerCase();
-            var isAct = tCls.indexOf('active') >= 0 || pCls.indexOf('active') >= 0 || tCls.indexOf('cur') >= 0 || pCls.indexOf('cur') >= 0 || tCls.indexOf('select') >= 0;
+            var tCls = (tel.className ? String(tel.className) : '').toLowerCase();
+            var pCls = (tel.parentElement && tel.parentElement.className ? String(tel.parentElement.className) : '').toLowerCase();
+            var isAct = tCls.indexOf('active') >= 0 || pCls.indexOf('active') >= 0 || tCls.indexOf('cur') >= 0 || pCls.indexOf('cur') >= 0 || tCls.indexOf('select') >= 0 || pCls.indexOf('select') >= 0;
             if (isAllTxt) {
               hasAllTab = true;
-              if (isAct || tel.tagName !== 'A') allTabActive = true;
+              if (isAct || tel.tagName === 'SPAN') allTabActive = true;
             } else if (isOtherTxt) {
-              if (isAct && tel.tagName !== 'A') otherTabActive = true;
+              if (isAct || tel.tagName === 'SPAN') otherTabActive = true;
             }
           }
           if (hasAllTab && !allTabActive && otherTabActive) {
@@ -319,7 +321,7 @@ object AvisoJsScripts {
         function parseTaskTimerSec(txt) {
           if (!txt) return -1;
           var minMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
-          var secMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
+          var secMatch = txt.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
           var total = 0;
           if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
           if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
@@ -336,7 +338,7 @@ object AvisoJsScripts {
           var rawRowLow = rawRow.toLowerCase();
 
           var mayBeActive =
-            rawRowLow.indexOf('осталось') >= 0 ||
+            /осталось\s*:|осталось\s+\d+\s*(?:сек|мин)/i.test(rawRowLow) ||
             rawRowLow.indexOf('left:') >= 0 ||
             rawRowLow.indexOf('подождите') >= 0 ||
             rawRowLow.indexOf('please wait') >= 0 ||
@@ -364,7 +366,7 @@ object AvisoJsScripts {
           var rLower = rText.toLowerCase();
 
           var isActiveRow =
-            rLower.indexOf('осталось') >= 0 ||
+            /осталось\s*:|осталось\s+\d+\s*(?:сек|мин)/i.test(rLower) ||
             rLower.indexOf('left:') >= 0 ||
             rLower.indexOf('подождите') >= 0 ||
             rLower.indexOf('please wait') >= 0 ||
@@ -1339,7 +1341,7 @@ object AvisoJsScripts {
         function parseTaskTimerSec(txt) {
           if (!txt) return -1;
           var minMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
-          var secMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
+          var secMatch = txt.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
           var total = 0;
           if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
           if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
@@ -1364,7 +1366,7 @@ object AvisoJsScripts {
             rLower.indexOf('confirm like') >= 0 ||
             rLower.indexOf('просмотрено') >= 0 ||
             rLower.indexOf('left:') >= 0 ||
-            rLower.indexOf('осталось') >= 0 ||
+            /осталось\s*:|осталось\s+\d+\s*(?:сек|мин)/i.test(rLower) ||
             rLower.indexOf('refuse to perform') >= 0 ||
             rLower.indexOf('отказаться от выполнения') >= 0 ||
             rLower.indexOf('задача выполнена') >= 0 ||
@@ -2096,6 +2098,217 @@ object AvisoJsScripts {
     """.trimIndent()
 
   /**
+   * Rules 1, 2, 3 Unified Video & Ad Inspector (<10ms per poll):
+   * - Detects dead/blocked video pages.
+   * - Actively detects YouTube ads (player overlay classes + visible 'Sponsored'/'Реклама' inside player).
+   * - Reads exact <video> { exists, paused, readyState, currentTime, duration, ended }.
+   * - When non-ad video is paused or at currentTime === 0, mutes, calls video.play(), clicks
+   *   .ytp-large-play-button (throttled), and reports coordinates for native MotionEvent tap fallback.
+   */
+  val INSPECT_YT_VIDEO_AND_AD_STATE =
+    """
+    (function() {
+      try {
+        var vw = window.innerWidth || 0;
+        var vh = window.innerHeight || 0;
+        var href = window.location.href || '';
+        var lowerHref = href.toLowerCase();
+        var isYouTube = lowerHref.indexOf('youtube.com') >= 0 || lowerHref.indexOf('youtu.be') >= 0 || lowerHref.indexOf('youtube-nocookie.com') >= 0;
+        var bodyTxt = (document.body ? (document.body.innerText || '') : '').replace(/\s+/g, ' ').trim();
+        var lowerBody = bodyTxt.toLowerCase();
+
+        var isDead = lowerBody.indexOf('video unavailable') >= 0 ||
+                     lowerBody.indexOf('видео недоступно') >= 0 ||
+                     lowerBody.indexOf('private video') >= 0 ||
+                     lowerBody.indexOf('это личное видео') >= 0 ||
+                     lowerBody.indexOf('sign in to confirm you’re not a bot') >= 0 ||
+                     lowerBody.indexOf('sign in to confirm you\'re not a bot') >= 0 ||
+                     lowerBody.indexOf('подтвердите, что вы не робот') >= 0 ||
+                     lowerBody.indexOf('the video has been removed') >= 0 ||
+                     lowerBody.indexOf('видео удалено') >= 0;
+
+        function isVisibleEl(el) {
+          if (!el) return false;
+          var view = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
+          var style = view.getComputedStyle(el);
+          if (style && (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0)) return false;
+          var r = el.getBoundingClientRect();
+          return r.width > 10 && r.height > 10;
+        }
+        function isPlayControlNotPause(el) {
+          if (!el) return false;
+          var aria = (el.getAttribute('aria-label') || '').toLowerCase();
+          var title = (el.getAttribute('title') || el.getAttribute('data-title-no-tooltip') || '').toLowerCase();
+          var combined = aria + ' ' + title;
+          return combined.indexOf('pause') < 0 && combined.indexOf('пауза') < 0 && combined.indexOf('приостановить') < 0;
+        }
+        function triggerPlayClick(el) {
+          if (!el) return;
+          var now = Date.now();
+          var lastTs = el.dataset ? parseInt(el.dataset.avisoPlayTs || '0', 10) : 0;
+          if (lastTs > 0 && (now - lastTs) < 1500) return;
+          if (el.dataset) el.dataset.avisoPlayTs = String(now);
+          try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
+          if (typeof el.focus === 'function') try { el.focus(); } catch (_) {}
+          try { el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true })); } catch (_) {}
+          try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (_) {}
+          try { el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true })); } catch (_) {}
+          try { el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); } catch (_) {}
+          if (typeof el.click === 'function') {
+            try { el.click(); } catch (_) {}
+          } else {
+            try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
+          }
+        }
+        function detectAdInDoc(doc, vEl) {
+          if (!doc) return false;
+          if (doc.querySelector('.html5-video-player.ad-showing, .html5-video-player.ad-interrupting, .ytp-ad-player-overlay, .ytp-ad-preview-container, .ytp-ad-text')) {
+            return true;
+          }
+          var playerRoot = doc.querySelector('#movie_player, .html5-video-player, ytm-player, #player, #player-container-id, .player-container, ytm-custom-control');
+          var vRect = vEl ? vEl.getBoundingClientRect() : null;
+          var scanRoot = playerRoot || doc.body;
+          if (scanRoot) {
+            var nodes = scanRoot.querySelectorAll('span, div');
+            for (var i = 0; i < nodes.length; i++) {
+              var n = nodes[i];
+              var txt = n.innerText ? n.innerText.trim() : '';
+              if (txt !== 'Sponsored' && txt !== 'Реклама') continue;
+              var nr = n.getBoundingClientRect();
+              if (nr.width <= 0 || nr.height <= 0) continue;
+              if (playerRoot) return true;
+              if (vRect && vRect.width > 0 && nr.top >= vRect.top - 20 && nr.bottom <= vRect.bottom + 90) return true;
+            }
+          }
+          return false;
+        }
+        function inspectDoc(doc, offsetX, offsetY) {
+          if (!doc) return null;
+          var vEl = doc.querySelector('video.html5-main-video') || doc.querySelector('video');
+          var isAd = detectAdInDoc(doc, vEl);
+          if (!vEl && !isAd) return null;
+
+          var paused = vEl ? !!vEl.paused : true;
+          var ended = vEl ? !!vEl.ended : false;
+          var readyState = vEl ? (vEl.readyState || 0) : 0;
+          var currentTime = vEl ? (Number(vEl.currentTime) || 0) : 0;
+          var duration = vEl && isFinite(vEl.duration) ? (Number(vEl.duration) || 0) : 0;
+
+          if (vEl) {
+            vEl.muted = true;
+            if (!ended && (paused || currentTime === 0)) {
+              try {
+                var p = vEl.play();
+                if (p && p.catch) p.catch(function(){});
+              } catch (_) {}
+            }
+          }
+
+          var playBtnX = 0;
+          var playBtnY = 0;
+          if (!isAd && vEl && !ended && (paused || currentTime === 0)) {
+            var selectors = ['.ytp-large-play-button', 'button[aria-label="Play"]', 'button[aria-label="Смотреть"]', '.ytp-play-button'];
+            for (var s = 0; s < selectors.length; s++) {
+              var cand = doc.querySelector(selectors[s]);
+              if (cand && isVisibleEl(cand) && isPlayControlNotPause(cand)) {
+                var br = cand.getBoundingClientRect();
+                triggerPlayClick(cand);
+                playBtnX = br.left + br.width / 2 + offsetX;
+                playBtnY = br.top + br.height / 2 + offsetY;
+                break;
+              }
+            }
+          }
+
+          var playerCenterX = 0;
+          var playerCenterY = 0;
+          var targetBox = vEl || doc.querySelector('#movie_player, .html5-video-player, ytm-player, #player-container-id');
+          if (targetBox) {
+            var tr = targetBox.getBoundingClientRect();
+            if (tr.width > 20 && tr.height > 20) {
+              playerCenterX = tr.left + tr.width / 2 + offsetX;
+              playerCenterY = tr.top + tr.height / 2 + offsetY;
+            }
+          }
+
+          return {
+            exists: !!vEl,
+            paused: paused,
+            ended: ended,
+            readyState: readyState,
+            currentTime: currentTime,
+            duration: duration,
+            isAdPlaying: isAd,
+            playBtnCenterX: playBtnX,
+            playBtnCenterY: playBtnY,
+            playerCenterX: playerCenterX,
+            playerCenterY: playerCenterY
+          };
+        }
+
+        var result = inspectDoc(document, 0, 0);
+        var crossOriginIframe = false;
+        var iframeCenterX = 0;
+        var iframeCenterY = 0;
+
+        if (!result || !result.exists) {
+          var frames = document.querySelectorAll('iframe');
+          for (var f = 0; f < frames.length; f++) {
+            var fr = frames[f];
+            var fRect = fr.getBoundingClientRect();
+            try {
+              var fDoc = fr.contentDocument || (fr.contentWindow && fr.contentWindow.document);
+              if (fDoc) {
+                var fRes = inspectDoc(fDoc, fRect.left, fRect.top);
+                if (fRes) {
+                  result = fRes;
+                  if (fRes.exists) break;
+                }
+                continue;
+              }
+            } catch (_) {}
+            var src = (fr.getAttribute('src') || '').toLowerCase();
+            if (!crossOriginIframe && fRect.width >= 120 && fRect.height >= 80 &&
+                (src.indexOf('youtube') >= 0 || src.indexOf('youtu.be') >= 0 || src === '' || src.indexOf('http') === 0)) {
+              crossOriginIframe = true;
+              iframeCenterX = fRect.left + fRect.width / 2;
+              iframeCenterY = fRect.top + fRect.height / 2;
+            }
+          }
+        }
+
+        var hasIframe = !!document.querySelector('iframe');
+        var isBlank = (!lowerHref || lowerHref === 'about:blank' || (bodyTxt.length === 0 && !(result && result.exists) && !hasIframe));
+
+        return JSON.stringify({
+          url: href.slice(0, 120),
+          isYouTube: isYouTube,
+          isDead: isDead,
+          isBlank: isBlank,
+          exists: result ? result.exists : false,
+          paused: result ? result.paused : true,
+          ended: result ? result.ended : false,
+          readyState: result ? result.readyState : 0,
+          currentTime: result ? result.currentTime : 0,
+          duration: result ? result.duration : 0,
+          isAdPlaying: result ? result.isAdPlaying : false,
+          playBtnCenterX: result ? result.playBtnCenterX : 0,
+          playBtnCenterY: result ? result.playBtnCenterY : 0,
+          playerCenterX: result ? result.playerCenterX : 0,
+          playerCenterY: result ? result.playerCenterY : 0,
+          crossOriginIframe: crossOriginIframe,
+          iframeCenterX: iframeCenterX,
+          iframeCenterY: iframeCenterY,
+          vw: vw,
+          vh: vh
+        });
+      } catch (e) {
+        return JSON.stringify({ error: String(e), exists: false, paused: true, ended: false, readyState: 0, currentTime: 0, isAdPlaying: false });
+      }
+    })();
+    """.trimIndent()
+
+  /**
    * Inspects Tab 1 (aviso.bz/tasks-surf) DOM for Surfing tasks and returns JSON.
    */
   val INSPECT_SURFING_PAGE =
@@ -2376,11 +2589,10 @@ object AvisoJsScripts {
         }
         function scanDocForSkip(doc, offsetX, offsetY) {
           if (!doc) return { clicked: false, adShowing: false, centerX: 0, centerY: 0, vw: 0, vh: 0 };
-          var playerEl = doc.querySelector('#movie_player, .html5-video-player, ytm-player');
+          var playerEl = doc.querySelector('#movie_player, .html5-video-player, ytm-player, #player, #player-container-id, .player-container, ytm-custom-control');
           var playerTxt = playerEl ? (playerEl.textContent || '').toLowerCase() : '';
-          var adShowing = !!doc.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytp-ad-preview-container, ytm-ad-slot-renderer, .ytp-ad-text') ||
-                          playerTxt.indexOf('sponsored') >= 0 ||
-                          playerTxt.indexOf('реклама') >= 0;
+          var adShowing = !!doc.querySelector('.html5-video-player.ad-showing, .html5-video-player.ad-interrupting, .ytp-ad-player-overlay, .ytp-ad-preview-container, .ytp-ad-text') ||
+                          (playerEl && (playerTxt.indexOf('sponsored') >= 0 || playerTxt.indexOf('реклама') >= 0));
           var selectors = [
             '.ytp-skip-ad-button',
             '.ytp-ad-skip-button',
