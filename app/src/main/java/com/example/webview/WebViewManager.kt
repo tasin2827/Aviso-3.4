@@ -847,7 +847,8 @@ class WebViewManager(
       host.endsWith(".youtube.com") ||
       host == "youtube-nocookie.com" ||
       host.endsWith(".youtube-nocookie.com") ||
-      host == "accounts.google.com"
+      host == "accounts.google.com" ||
+      host == "consent.google.com"
   }
 
   private fun isAvisoHost(url: String): Boolean {

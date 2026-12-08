@@ -701,6 +701,7 @@ class AutomationEngine(
   private suspend fun runAutomationStateMachine() {
     var needsInitialNav = true
     var consecutiveLikeTasks = 0
+    var watchRecoveryAttempts = 0
     var cachedPostReloadInfo: JSONObject? = null
     while (!shouldStopDueToTimer()) {
       try {
@@ -828,8 +829,18 @@ class AutomationEngine(
       val tasksCount = pageInfo.optInt("tasksCount", 0)
       val likeTasksCount =
         if (mode == AutomationTaskMode.YOUTUBE) pageInfo.optInt("likeTasksCount", 0) else 0
+      val watchHeaderCount =
+        if (mode == AutomationTaskMode.YOUTUBE) pageInfo.optInt("watchHeaderCount", 0) else 0
+      val watchSubCount =
+        if (mode == AutomationTaskMode.YOUTUBE) pageInfo.optInt("watchSubCount", 0) else 0
       if (mode == AutomationTaskMode.YOUTUBE) {
-        log(LogLevel.INFO, "[YT DOM] WatchVideo=$tasksCount, Like=$likeTasksCount")
+        val extra =
+          if (tasksCount == 0 && (watchHeaderCount > 0 || watchSubCount > 0)) {
+            " (header=$watchHeaderCount, sub=$watchSubCount, diag=${pageInfo.optString("watchDiag")})"
+          } else {
+            ""
+          }
+        log(LogLevel.INFO, "[YT DOM] WatchVideo=$tasksCount, Like=$likeTasksCount$extra")
       }
 
       // STATE 2: Single-pass Active Task / Orphan Confirm Gate (uses already-scanned pageInfo — zero duplicate JS round-trip)
@@ -854,6 +865,7 @@ class AutomationEngine(
       val sleepSec = _uiState.value.settings.emptyQueueSleepSeconds.coerceIn(45, 120)
       if (tasksCount <= 0 && likeTasksCount <= 0) {
         consecutiveLikeTasks = 0
+        watchRecoveryAttempts = 0
         log(LogLevel.WARN, "No ${mode.label} tasks right now, refreshing in ${sleepSec}s...")
         var sec = sleepSec
         while (sec >= 1 && !shouldStopDueToTimer()) {
@@ -874,6 +886,25 @@ class AutomationEngine(
       }
 
       if (mode == AutomationTaskMode.YOUTUBE && tasksCount <= 0 && likeTasksCount > 0) {
+        val curMainLower = webViewManager.mainUrl.value.lowercase()
+        val onFilteredTabUrl = curMainLower.contains("tab=") && !curMainLower.contains("tab=all")
+        if (onFilteredTabUrl || ((watchSubCount > 0 || watchHeaderCount > 0) && watchRecoveryAttempts < 2)) {
+          watchRecoveryAttempts++
+          log(
+            LogLevel.WARN,
+            "[YT WARN] Blocking Like fallback — Watch tasks detected/filtered (header=$watchHeaderCount, sub=$watchSubCount, url=$curMainLower) -> reloading Все tab",
+          )
+          val recCommit = webViewManager.mainCommitSeq.value
+          val recFinish = webViewManager.mainLoadSeq.value
+          if (onFilteredTabUrl) {
+            webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)
+          } else {
+            webViewManager.evaluateJs(0, AvisoJsScripts.ENSURE_YOUTUBE_ALL_TAB)
+          }
+          webViewManager.awaitReloadCommittedOrFinished(0, recCommit, recFinish, 2_000L)
+          continue
+        }
+
         log(LogLevel.STATE, "[STATE 2] Watch queue empty ($likeTasksCount Like tasks available) -> running Like task")
         checkAndPauseIfCaptcha()
         if (shouldStopDueToTimer()) break
@@ -903,6 +934,7 @@ class AutomationEngine(
 
         if (!shouldStopDueToTimer() && consecutiveLikeTasks >= 5) {
           consecutiveLikeTasks = 0
+          watchRecoveryAttempts = 0
           cachedPostReloadInfo = null
           log(LogLevel.STATE, "Completed 5 Like tasks -> reloading page to check for Watch Video tasks")
           val c5Commit = webViewManager.mainCommitSeq.value
@@ -916,6 +948,7 @@ class AutomationEngine(
       }
 
       consecutiveLikeTasks = 0
+      watchRecoveryAttempts = 0
 
       // Parse timer from task row (seconds or minutes) + configured buffer (Rule 3: >= tariffSeconds + 3)
       val parsedRawSec = pageInfo.optInt("firstTaskTimerSec", -1)
@@ -1198,7 +1231,11 @@ class AutomationEngine(
       val clickJson = runCatching { JSONObject(clickRaw) }.getOrNull()
       if (clickJson == null || !clickJson.optBoolean("clicked", false)) {
         webViewManager.setYouTubeWatchActive(false)
-        log(LogLevel.WARN, "[STATE 2] Failed to click YouTube link -> reloading page")
+        if (clickJson?.optBoolean("cooldown", false) == true) {
+          delay(450L)
+          return@withLock null
+        }
+        log(LogLevel.WARN, "[STATE 2] Failed to click YouTube link (${clickRaw.take(120)}) -> reloading page")
         val failCommit = webViewManager.mainCommitSeq.value
         val failFinish = webViewManager.mainLoadSeq.value
         webViewManager.loadUrl(0, YOUTUBE_TASKS_URL)

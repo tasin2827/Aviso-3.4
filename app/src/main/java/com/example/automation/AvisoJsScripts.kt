@@ -152,11 +152,11 @@ object AvisoJsScripts {
                                 href.indexOf('tab=sub') >= 0 ||
                                 href.indexOf('tab=dor') >= 0 ||
                                 (href.indexOf('tab=') >= 0 && href.indexOf('tab=all') < 0);
-        if (!isWrongYoutubeTab && isYoutubeTasksPage && !is404 && !isLoginPage) {
+        var hasAllTab = false;
+        var allTabActive = false;
+        var otherTabActive = false;
+        if (isYoutubeTasksPage && !is404 && !isLoginPage) {
           var tabLinks = document.querySelectorAll('a, span, button');
-          var hasAllTab = false;
-          var allTabActive = false;
-          var otherTabActive = false;
           for (var tl = 0; tl < tabLinks.length; tl++) {
             var tel = tabLinks[tl];
             if (tel.querySelector && tel.querySelector('a')) continue;
@@ -170,7 +170,9 @@ object AvisoJsScripts {
             if (tr.width <= 0 || tr.height <= 0 || tr.height > 60) continue;
             var tCls = (tel.className ? String(tel.className) : '').toLowerCase();
             var pCls = (tel.parentElement && tel.parentElement.className ? String(tel.parentElement.className) : '').toLowerCase();
-            var isAct = tCls.indexOf('active') >= 0 || pCls.indexOf('active') >= 0 || tCls.indexOf('cur') >= 0 || pCls.indexOf('cur') >= 0 || tCls.indexOf('select') >= 0 || pCls.indexOf('select') >= 0;
+            var tCs = window.getComputedStyle(tel);
+            var hasBorderActive = tCs && parseFloat(tCs.borderBottomWidth || '0') >= 1.5 && tCs.borderBottomStyle !== 'none' && tCs.borderBottomColor !== 'rgba(0, 0, 0, 0)' && tCs.borderBottomColor !== 'transparent';
+            var isAct = tCls.indexOf('active') >= 0 || pCls.indexOf('active') >= 0 || tCls.indexOf('cur') >= 0 || pCls.indexOf('cur') >= 0 || tCls.indexOf('select') >= 0 || pCls.indexOf('select') >= 0 || tel.getAttribute('aria-selected') === 'true' || hasBorderActive;
             if (isAllTxt) {
               hasAllTab = true;
               if (isAct || tel.tagName === 'SPAN') allTabActive = true;
@@ -178,7 +180,7 @@ object AvisoJsScripts {
               if (isAct || tel.tagName === 'SPAN') otherTabActive = true;
             }
           }
-          if (hasAllTab && !allTabActive && otherTabActive) {
+          if (!isWrongYoutubeTab && hasAllTab && !allTabActive && otherTabActive) {
             isWrongYoutubeTab = true;
           }
         }
@@ -286,31 +288,51 @@ object AvisoJsScripts {
 
         function isExcludedRow(row) {
           if (!row) return true;
-          if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, [class*="static"], [id*="static"], [class*="banner"], [id*="banner"], [class*="honor"], .msg-box, [id*="message"]')) return true;
+          if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, .static-links, #static-links, [class*="static-link"], [id*="static-link"], [class*="banner"], [id*="banner"], [class*="honor"], .msg-box, .message-box, #message-box')) return true;
           var st = window.getComputedStyle(row);
           if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0)) return true;
           var rRect = row.getBoundingClientRect();
-          if (rRect.width < 120 || rRect.height < 24 || rRect.height > 340) return true;
-          if (!row.querySelector('a, span[onclick], div[onclick], span[class], button')) return true;
+          if (rRect.width < 100 || rRect.height < 18 || rRect.height > 420) return true;
+          if (!row.querySelector('a, [onclick], span, button')) return true;
           return false;
+        }
+        function parseTaskTimerSec(txt) {
+          if (!txt) return -1;
+          var clean = String(txt).replace(/[\u200B-\u200F\uFEFF]/g, '').replace(/\u00A0/g, ' ');
+          var minMatch = clean.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
+          var secMatch = clean.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?|с\.)(?![а-яёa-z0-9])/i);
+          var total = 0;
+          if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
+          if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
+          return total > 0 ? total : -1;
         }
         function dedupeRows(list) {
           var out = [];
           for (var i = 0; i < list.length; i++) {
             var a = list[i];
             var dropA = false;
-            for (var j = 0; j < list.length; j++) {
+            var aHasMulti = a.querySelectorAll && a.querySelectorAll('tr').length > 1;
+            if (aHasMulti) dropA = true;
+            for (var j = 0; j < list.length && !dropA; j++) {
               if (i === j) continue;
               var b = list[j];
               if (a.contains(b)) {
-                var aId = a.id || '';
-                if (!(a.tagName === 'TR' && (aId.indexOf('ads_') === 0 || aId.indexOf('ads-') === 0))) {
-                  dropA = true; break;
+                var aSingleTr = a.tagName === 'TR' && (!a.querySelectorAll || a.querySelectorAll('tr').length === 0);
+                var aHasTimer = parseTaskTimerSec(a.innerText || '') > 0;
+                var bHasTimer = parseTaskTimerSec(b.innerText || '') > 0;
+                if (aSingleTr || (aHasTimer && !bHasTimer)) {
+                  // Keep full task row (TR or container that owns timer) over narrower inner cell DIV
+                } else {
+                  dropA = true;
+                  break;
                 }
               } else if (b.contains(a)) {
-                var bId = b.id || '';
-                if (b.tagName === 'TR' && (bId.indexOf('ads_') === 0 || bId.indexOf('ads-') === 0)) {
-                  dropA = true; break;
+                var bSingleTr = b.tagName === 'TR' && (!b.querySelectorAll || b.querySelectorAll('tr').length === 0);
+                var bTimer = parseTaskTimerSec(b.innerText || '') > 0;
+                var aTimer = parseTaskTimerSec(a.innerText || '') > 0;
+                if (bSingleTr || (bTimer && !aTimer)) {
+                  dropA = true;
+                  break;
                 }
               }
             }
@@ -318,14 +340,52 @@ object AvisoJsScripts {
           }
           return out;
         }
-        function parseTaskTimerSec(txt) {
-          if (!txt) return -1;
-          var minMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
-          var secMatch = txt.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
-          var total = 0;
-          if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
-          if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
-          return total > 0 ? total : -1;
+        function hasVisibleNodeText(root, needles) {
+          var nodes = root.querySelectorAll('button, a, span, div, input[type="button"], input[type="submit"]');
+          for (var i = 0; i < nodes.length; i++) {
+            var n = nodes[i];
+            var raw = (n.textContent || n.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (!raw || raw.length > 90) continue;
+            var matched = false;
+            for (var k = 0; k < needles.length; k++) {
+              if (raw === needles[k] || raw.indexOf(needles[k]) >= 0) { matched = true; break; }
+            }
+            if (!matched || !isVis(n)) continue;
+            var visTxt = (n.innerText || n.textContent || n.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (visTxt && visTxt.length <= 70) {
+              for (var k2 = 0; k2 < needles.length; k2++) {
+                if (visTxt === needles[k2] || visTxt.indexOf(needles[k2]) >= 0) return true;
+              }
+            }
+          }
+          return false;
+        }
+
+        var watchHeaderCount = 0;
+        var watchHeaderMatch = bodyText.match(/просмотр\s+видео\s*\(?(\d+)\)?|watch\s+(?:the\s+)?video\s*\(?(\d+)\)?/i);
+        if (watchHeaderMatch) {
+          watchHeaderCount = parseInt(watchHeaderMatch[1] || watchHeaderMatch[2] || '0', 10) || 0;
+        }
+        var watchSubCount = 0;
+        var watchDiag = '';
+        var subScan = document.querySelectorAll('span, div, p, small');
+        for (var ws = 0; ws < subScan.length; ws++) {
+          var wse = subScan[ws];
+          var wsRaw = (wse.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (wsRaw === 'просмотр видеоролика' || wsRaw === 'watch the video') {
+            if (isVis(wse)) {
+              watchSubCount++;
+              if (!watchDiag && watchSubCount === 1) {
+                var pTr = wse.closest ? wse.closest('tr, [id^="ads_"], [id^="ads-"]') : null;
+                if (pTr) {
+                  var pRect = pTr.getBoundingClientRect();
+                  watchDiag = pTr.tagName + '#' + (pTr.id || '') + ':len=' + (pTr.innerText || '').length + ':raw=' + (pTr.textContent || '').length + ':w=' + Math.round(pRect.width) + ':h=' + Math.round(pRect.height) + ':sec=' + parseTaskTimerSec(pTr.innerText || '');
+                } else {
+                  watchDiag = 'no-tr-parent';
+                }
+              }
+            }
+          }
         }
 
         var rawWatchRows = [];
@@ -333,8 +393,9 @@ object AvisoJsScripts {
         var allContainers = document.querySelectorAll('tr, div');
         for (var r = 0; r < allContainers.length; r++) {
           var row = allContainers[r];
+          if (row.tagName === 'DIV' && row.querySelectorAll && row.querySelectorAll('tr').length > 0) continue;
           var rawRow = row.textContent || '';
-          if (rawRow.length < 8 || rawRow.length > 900) continue;
+          if (rawRow.length < 8 || rawRow.length > 6000) continue;
           var rawRowLow = rawRow.toLowerCase();
 
           var mayBeActive =
@@ -362,21 +423,18 @@ object AvisoJsScripts {
           if (!mayBeActive && !mayBeTask) continue;
           if (isExcludedRow(row)) continue;
           var rText = (row.innerText || '').trim();
-          if (!rText || rText.length > 550) continue;
+          if (!rText || rText.length > 1400) continue;
           var rLower = rText.toLowerCase();
 
           var isActiveRow =
             /осталось\s*:|осталось\s+\d+\s*(?:сек|мин)/i.test(rLower) ||
             rLower.indexOf('left:') >= 0 ||
-            rLower.indexOf('подождите') >= 0 ||
-            rLower.indexOf('please wait') >= 0 ||
             rLower.indexOf('задание не завершено') >= 0 ||
             rLower.indexOf('продолжить просмотр') >= 0 ||
             rLower.indexOf('continue watching') >= 0 ||
-            rLower.indexOf('приступить к выполнению') >= 0 ||
-            rLower.indexOf('начать выполнение') >= 0 ||
             rLower.indexOf('отказаться от выполнения') >= 0 ||
-            rLower.indexOf('refuse to perform') >= 0;
+            rLower.indexOf('refuse to perform') >= 0 ||
+            hasVisibleNodeText(row, ['подождите', 'please wait', 'приступить к выполнению', 'начать выполнение']);
 
           if (!isActiveRow) {
             var rowIdStr = row.id || '';
@@ -410,35 +468,34 @@ object AvisoJsScripts {
           }
 
           if (
-            rLower.indexOf('подтвердить просмотр') >= 0 ||
-            rLower.indexOf('confirm viewing') >= 0 ||
-            rLower.indexOf('подтвердить лайк') >= 0 ||
-            rLower.indexOf('confirm like') >= 0 ||
-            rLower.indexOf('просмотрено') >= 0 ||
-            rLower.indexOf('задача выполнена') >= 0 ||
-            rLower.indexOf('task completed') >= 0 ||
             rLower.indexOf('подписаться на канал') >= 0 ||
             rLower.indexOf('subscribe to') >= 0 ||
             rLower.indexOf('статические ссылки') >= 0 ||
-            rLower.indexOf('static links') >= 0
+            rLower.indexOf('static links') >= 0 ||
+            hasVisibleNodeText(row, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'задача выполнена', 'task completed'])
           ) continue;
 
-          // Inspect exact subtitle nodes so a video whose title happens to say "like it" is still classified as Watch Video
+          // Inspect exact subtitle nodes inside row
           var hasWatchSubNode = false;
           var hasLikeSubNode = false;
+          var taskSubCount = 0;
           var subNodes = row.querySelectorAll('span, div, p, small');
           for (var sn = 0; sn < subNodes.length; sn++) {
             var sTxt = (subNodes[sn].innerText || subNodes[sn].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
             if (sTxt === 'просмотр видеоролика' || sTxt === 'watch the video' || sTxt === 'просмотр видео' || sTxt === 'watch video') {
               hasWatchSubNode = true;
+              if (sTxt === 'просмотр видеоролика' || sTxt === 'watch the video') taskSubCount++;
             } else if (sTxt === 'поставить лайк' || sTxt === 'like it' || sTxt === 'put like') {
               hasLikeSubNode = true;
+              taskSubCount++;
             }
           }
+          if (row.tagName === 'DIV' && taskSubCount > 1) continue;
 
           var hasWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch video') >= 0;
+          var hasStrongWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0;
           var parsedRowSec = parseTaskTimerSec(rText);
-          if ((hasWatchSubNode || (hasWatchPhrase && !hasLikeSubNode)) && parsedRowSec > 0) {
+          if (hasWatchSubNode || (hasStrongWatchPhrase && !hasLikeSubNode) || (hasWatchPhrase && !hasLikeSubNode && parsedRowSec > 0)) {
             rawWatchRows.push(row);
             continue;
           }
@@ -453,6 +510,12 @@ object AvisoJsScripts {
         var likeRows = dedupeRows(rawLikeRows);
         var firstTaskTimerSec = candidateRows.length > 0 ? parseTaskTimerSec(candidateRows[0].innerText || '') : -1;
 
+        if (!isWrongYoutubeTab && isYoutubeTasksPage && !is404 && !isLoginPage &&
+            hasAllTab && !allTabActive && candidateRows.length === 0 && !hasActiveTask && !hasOrphanConfirm &&
+            likeRows.length > 0 && watchHeaderCount <= 0 && watchSubCount === 0) {
+          isWrongYoutubeTab = true;
+        }
+
         var clickedType = '';
         var clicked = false;
         var clickedText = '';
@@ -465,7 +528,6 @@ object AvisoJsScripts {
           for (var w = 0; w < candidateRows.length && !clicked; w++) {
             var wRow = candidateRows[w];
             var wTimer = parseTaskTimerSec(wRow.innerText || '');
-            if (wTimer <= 0) continue;
             var subTop = 999999;
             var wSubs = wRow.querySelectorAll('span, div, p, small');
             for (var s = 0; s < wSubs.length; s++) {
@@ -475,7 +537,7 @@ object AvisoJsScripts {
                 if (sRect.width > 0 && sRect.height > 0 && sRect.top < subTop) subTop = sRect.top;
               }
             }
-            var wCands = wRow.querySelectorAll('a, span[onclick], div[onclick], button, span[class], div[class]');
+            var wCands = wRow.querySelectorAll('a, span[onclick], div[onclick], button, span[class], div[class], span[id], span');
             var bestW = null;
             var bestWScore = -1;
             for (var a = 0; a < wCands.length; a++) {
@@ -486,7 +548,7 @@ object AvisoJsScripts {
               if (!ct || ct.length > 100) continue;
               if (ct === 'просмотр видеоролика' || ct === 'watch the video' || ct === 'просмотр видео' || ct === 'watch video') continue;
               if (ct.indexOf('жалоба') >= 0 || ct.indexOf('скрыть') >= 0 || ct.indexOf('бан') >= 0 || ct.indexOf('complain') >= 0 || ct.indexOf('report') >= 0 || ct.indexOf('инструкция') >= 0 || ct.indexOf('instruction') >= 0) continue;
-              if (/^\(?[\d.,]+\s*(?:₽|руб|rub|сек|sec)\)?$/i.test(ct)) continue;
+              if (/^\(?[\d.,]+\s*(?:₽|руб|rub|сек|sec)\)?$/i.test(ct) || /^\(\d+\)\s*[\d.,]+\s*(?:₽|руб|rub)/i.test(ct)) continue;
               if (/^\(\d{2}\.\d{2}\.\d{4}\)$/.test(ct) || /^\(\d+\)$/.test(ct)) continue;
               if (cand.querySelectorAll('a, button').length > 0 && cand.tagName !== 'A') continue;
               var onclickAttr = (cand.getAttribute('onclick') || '').toLowerCase();
@@ -501,7 +563,7 @@ object AvisoJsScripts {
               else if (cand.tagName === 'A' && hrefAttr && hrefAttr !== '#' && hrefAttr !== 'javascript:void(0)') score = 90;
               else if (cand.tagName === 'A' || cand.tagName === 'BUTTON' || cand.hasAttribute('onclick')) score = 80;
               else if (cand.tagName === 'SPAN' && (clsAttr.indexOf('link') >= 0 || clsAttr.indexOf('go') >= 0 || clsAttr.indexOf('title') >= 0 || clsAttr.indexOf('work') >= 0 || clsAttr.indexOf('serf') >= 0 || (style && style.cursor === 'pointer'))) score = 70;
-              else if (cand.tagName === 'SPAN' && clsAttr.length > 0 && cand.children.length === 0 && ct.length >= 1) score = 50;
+              else if (cand.tagName === 'SPAN' && cand.children.length === 0 && ct.length >= 1) score = 50;
               if (isAbove && score > 1) score += 200;
               if (score > bestWScore) { bestWScore = score; bestW = cand; }
             }
@@ -511,7 +573,7 @@ object AvisoJsScripts {
               clickedText = (bestW.innerText || bestW.textContent || '').trim().slice(0, 60);
               clickedHref = bestW.getAttribute('href') || '';
               clickedRowId = wRow.id || '';
-              clickedTimerSec = wTimer;
+              clickedTimerSec = wTimer > 0 ? wTimer : 15;
             }
           }
 
@@ -588,6 +650,9 @@ object AvisoJsScripts {
           activeText: activeText,
           tasksCount: candidateRows.length,
           likeTasksCount: likeRows.length,
+          watchHeaderCount: watchHeaderCount,
+          watchSubCount: watchSubCount,
+          watchDiag: watchDiag,
           firstTaskTimerSec: firstTaskTimerSec,
           balanceRub: balanceRub,
           clicked: clicked,
@@ -622,7 +687,7 @@ object AvisoJsScripts {
     """
     (function() {
       try {
-        var links = document.querySelectorAll('a');
+        var links = document.querySelectorAll('a, button, span[onclick], div[onclick]');
         for (var i = 0; i < links.length; i++) {
           var a = links[i];
           var txt = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -1301,33 +1366,73 @@ object AvisoJsScripts {
         }
         function isExcludedRow(row) {
           if (!row) return true;
-          if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, [class*="static"], [id*="static"], [class*="banner"], [id*="banner"], [class*="honor"], .msg-box, [id*="message"]')) return true;
+          if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, .static-links, #static-links, [class*="static-link"], [id*="static-link"], [class*="banner"], [id*="banner"], [class*="honor"], .msg-box, .message-box, #message-box')) return true;
           var st = window.getComputedStyle(row);
           if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0)) return true;
           var rRect = row.getBoundingClientRect();
-          if (rRect.width < 120 || rRect.height < 24 || rRect.height > 340) return true;
-          if (!row.querySelector('a, span[onclick], div[onclick], span[class], button')) return true;
+          if (rRect.width < 100 || rRect.height < 18 || rRect.height > 420) return true;
+          if (!row.querySelector('a, [onclick], span, button')) return true;
           return false;
+        }
+        function isVisEl(el) {
+          if (!el) return false;
+          var st = window.getComputedStyle(el);
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0)) return false;
+          var rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        }
+        function hasVisibleNodeText(root, needles) {
+          var nodes = root.querySelectorAll('button, a, span, div, input[type="button"], input[type="submit"]');
+          for (var i = 0; i < nodes.length; i++) {
+            var n = nodes[i];
+            var raw = (n.textContent || n.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (!raw || raw.length > 90) continue;
+            var matched = false;
+            for (var k = 0; k < needles.length; k++) {
+              if (raw === needles[k] || raw.indexOf(needles[k]) >= 0) { matched = true; break; }
+            }
+            if (!matched || !isVisEl(n)) continue;
+            var visTxt = (n.innerText || n.textContent || n.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (visTxt && visTxt.length <= 70) {
+              for (var k2 = 0; k2 < needles.length; k2++) {
+                if (visTxt === needles[k2] || visTxt.indexOf(needles[k2]) >= 0) return true;
+              }
+            }
+          }
+          return false;
+        }
+        function parseTaskTimerSec(txt) {
+          if (!txt) return -1;
+          var clean = String(txt).replace(/[\u200B-\u200F\uFEFF]/g, '').replace(/\u00A0/g, ' ');
+          var minMatch = clean.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
+          var secMatch = clean.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?|с\.)(?![а-яёa-z0-9])/i);
+          var total = 0;
+          if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
+          if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
+          return total > 0 ? total : -1;
         }
         function dedupeRows(list) {
           var out = [];
           for (var i = 0; i < list.length; i++) {
             var a = list[i];
             var dropA = false;
-            for (var j = 0; j < list.length; j++) {
+            if (a.querySelectorAll && a.querySelectorAll('tr').length > 1) dropA = true;
+            for (var j = 0; j < list.length && !dropA; j++) {
               if (i === j) continue;
               var b = list[j];
               if (a.contains(b)) {
-                var aId = a.id || '';
-                if (a.tagName === 'TR' && (aId.indexOf('ads_') === 0 || aId.indexOf('ads-') === 0)) {
-                  // keep tagged TR
-                } else {
+                var aSingleTr = a.tagName === 'TR' && (!a.querySelectorAll || a.querySelectorAll('tr').length === 0);
+                var aTimer = parseTaskTimerSec(a.innerText || '') > 0;
+                var bTimer = parseTaskTimerSec(b.innerText || '') > 0;
+                if (!(aSingleTr || (aTimer && !bTimer))) {
                   dropA = true;
                   break;
                 }
               } else if (b.contains(a)) {
-                var bId = b.id || '';
-                if (b.tagName === 'TR' && (bId.indexOf('ads_') === 0 || bId.indexOf('ads-') === 0)) {
+                var bSingleTr = b.tagName === 'TR' && (!b.querySelectorAll || b.querySelectorAll('tr').length === 0);
+                var bHasTimer = parseTaskTimerSec(b.innerText || '') > 0;
+                var aHasTimer = parseTaskTimerSec(a.innerText || '') > 0;
+                if (bSingleTr || (bHasTimer && !aHasTimer)) {
                   dropA = true;
                   break;
                 }
@@ -1338,44 +1443,28 @@ object AvisoJsScripts {
           return out;
         }
 
-        function parseTaskTimerSec(txt) {
-          if (!txt) return -1;
-          var minMatch = txt.match(/(?:^|[^\d])(\d+)\s*(?:мин(?:ут[аы]?)?|min(?:ute)?s?)(?![а-яёa-z0-9])/i);
-          var secMatch = txt.match(/(\d+)\s*(?:сек(?:унд[аы]?)?|sec(?:ond)?s?)(?![а-яёa-z0-9])/i);
-          var total = 0;
-          if (minMatch && minMatch[1]) total += parseInt(minMatch[1], 10) * 60;
-          if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
-          return total > 0 ? total : -1;
-        }
         var rawWatchRows = [];
         var allContainers = document.querySelectorAll('tr, div');
         for (var r = 0; r < allContainers.length; r++) {
           var row = allContainers[r];
+          if (row.tagName === 'DIV' && row.querySelectorAll && row.querySelectorAll('tr').length > 0) continue;
           var rawRow = row.textContent || '';
-          if (rawRow.length < 8 || rawRow.length > 900) continue;
+          if (rawRow.length < 8 || rawRow.length > 6000) continue;
           var rawRowLow = rawRow.toLowerCase();
           if (rawRowLow.indexOf('просмотр видеоролика') < 0 && rawRowLow.indexOf('watch the video') < 0 && rawRowLow.indexOf('просмотр видео') < 0 && rawRowLow.indexOf('watch video') < 0) continue;
           if (isExcludedRow(row)) continue;
           var rText = (row.innerText || '').trim();
-          if (!rText || rText.length > 550) continue;
+          if (!rText || rText.length > 1400) continue;
           var rLower = rText.toLowerCase();
           if (
-            rLower.indexOf('подтвердить просмотр') >= 0 ||
-            rLower.indexOf('confirm viewing') >= 0 ||
-            rLower.indexOf('подтвердить лайк') >= 0 ||
-            rLower.indexOf('confirm like') >= 0 ||
-            rLower.indexOf('просмотрено') >= 0 ||
             rLower.indexOf('left:') >= 0 ||
             /осталось\s*:|осталось\s+\d+\s*(?:сек|мин)/i.test(rLower) ||
             rLower.indexOf('refuse to perform') >= 0 ||
             rLower.indexOf('отказаться от выполнения') >= 0 ||
-            rLower.indexOf('задача выполнена') >= 0 ||
-            rLower.indexOf('task completed') >= 0 ||
             rLower.indexOf('задание не завершено') >= 0 ||
             rLower.indexOf('продолжить просмотр') >= 0 ||
             rLower.indexOf('continue watching') >= 0 ||
-            rLower.indexOf('приступить к выполнению') >= 0 ||
-            rLower.indexOf('начать выполнение') >= 0
+            hasVisibleNodeText(row, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'задача выполнена', 'task completed', 'приступить к выполнению', 'начать выполнение'])
           ) continue;
           if (
             rLower.indexOf('подписаться на канал') >= 0 ||
@@ -1385,15 +1474,23 @@ object AvisoJsScripts {
           ) continue;
           var hasWatchSubNode = false;
           var hasLikeSubNode = false;
+          var taskSubCount = 0;
           var sCheck = row.querySelectorAll('span, div, p, small');
           for (var sc = 0; sc < sCheck.length; sc++) {
             var scTxt = (sCheck[sc].innerText || sCheck[sc].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            if (scTxt === 'просмотр видеоролика' || scTxt === 'watch the video' || scTxt === 'просмотр видео' || scTxt === 'watch video') hasWatchSubNode = true;
-            else if (scTxt === 'поставить лайк' || scTxt === 'like it' || scTxt === 'put like') hasLikeSubNode = true;
+            if (scTxt === 'просмотр видеоролика' || scTxt === 'watch the video' || scTxt === 'просмотр видео' || scTxt === 'watch video') {
+              hasWatchSubNode = true;
+              if (scTxt === 'просмотр видеоролика' || scTxt === 'watch the video') taskSubCount++;
+            } else if (scTxt === 'поставить лайк' || scTxt === 'like it' || scTxt === 'put like') {
+              hasLikeSubNode = true;
+              taskSubCount++;
+            }
           }
+          if (row.tagName === 'DIV' && taskSubCount > 1) continue;
           var hasWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch video') >= 0;
-          if (!hasWatchSubNode && (!hasWatchPhrase || hasLikeSubNode)) continue;
-          if (parseTaskTimerSec(rText) <= 0) continue;
+          var hasStrongWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0;
+          var parsedRowSec = parseTaskTimerSec(rText);
+          if (!(hasWatchSubNode || (hasStrongWatchPhrase && !hasLikeSubNode) || (hasWatchPhrase && !hasLikeSubNode && parsedRowSec > 0))) continue;
           rawWatchRows.push(row);
         }
 
@@ -1402,7 +1499,6 @@ object AvisoJsScripts {
           var wRow = watchRows[w];
           var wText = (wRow.innerText || '');
           var parsedTimerSec = parseTaskTimerSec(wText);
-          if (parsedTimerSec <= 0) continue;
 
           // Locate gray subtitle inside row so we strictly prefer the top-line blue link ABOVE it
           var subtitleTop = 999999;
@@ -1417,7 +1513,7 @@ object AvisoJsScripts {
             }
           }
 
-          var candidates = wRow.querySelectorAll('a, span[onclick], div[onclick], button, span[class], div[class]');
+          var candidates = wRow.querySelectorAll('a, span[onclick], div[onclick], button, span[class], div[class], span[id], span');
           var best = null;
           var bestScore = -1;
           for (var a = 0; a < candidates.length; a++) {
@@ -1428,9 +1524,9 @@ object AvisoJsScripts {
             if (cRect.width <= 0 || cRect.height <= 0) continue;
             var ct = (cand.innerText || cand.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
             if (!ct || ct.length > 100) continue;
-            if (ct === 'просмотр видеоролика' || ct === 'watch the video') continue;
+            if (ct === 'просмотр видеоролика' || ct === 'watch the video' || ct === 'просмотр видео' || ct === 'watch video') continue;
             if (ct.indexOf('жалоба') >= 0 || ct.indexOf('скрыть') >= 0 || ct.indexOf('бан') >= 0 || ct.indexOf('complain') >= 0 || ct.indexOf('report') >= 0 || ct.indexOf('инструкция') >= 0 || ct.indexOf('instruction') >= 0) continue;
-            if (/^\(?[\d.,]+\s*(?:₽|руб|rub|сек|sec)\)?$/i.test(ct)) continue;
+            if (/^\(?[\d.,]+\s*(?:₽|руб|rub|сек|sec)\)?$/i.test(ct) || /^\(\d+\)\s*[\d.,]+\s*(?:₽|руб|rub)/i.test(ct)) continue;
             if (/^\(\d{2}\.\d{2}\.\d{4}\)$/.test(ct)) continue;
             if (/^\(\d+\)$/.test(ct)) continue;
             if (cand.querySelectorAll('a, button').length > 0 && cand.tagName !== 'A') continue;
@@ -1452,7 +1548,7 @@ object AvisoJsScripts {
               score = 80;
             } else if (cand.tagName === 'SPAN' && (clsAttr.indexOf('link') >= 0 || clsAttr.indexOf('go') >= 0 || clsAttr.indexOf('title') >= 0 || clsAttr.indexOf('work') >= 0 || clsAttr.indexOf('serf') >= 0 || style.cursor === 'pointer')) {
               score = 70;
-            } else if (cand.tagName === 'SPAN' && clsAttr.length > 0 && cand.children.length === 0 && ct.length >= 1) {
+            } else if (cand.tagName === 'SPAN' && cand.children.length === 0 && ct.length >= 1) {
               score = 50;
             }
 
@@ -1474,11 +1570,11 @@ object AvisoJsScripts {
               text: (best.innerText || best.textContent || '').trim().slice(0, 60),
               href: best.getAttribute('href') || '',
               rowId: wRow.id || '',
-              timerSec: parsedTimerSec
+              timerSec: parsedTimerSec > 0 ? parsedTimerSec : 15
             });
           }
         }
-        return JSON.stringify({ clicked: false });
+        return JSON.stringify({ clicked: false, watchRowsFound: watchRows.length });
       } catch (e) {
         return JSON.stringify({ clicked: false, error: String(e) });
       }
