@@ -37,17 +37,17 @@ service cloud.firestore {
 
     function isValidUserSchema(data) {
       return data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
-             (!('name' in data) || (data.name is string && data.name.size() <= 100)) &&
+             (!('name' in data) || data.name == null || (data.name is string && data.name.size() <= 100)) &&
              data.activeDeviceId is string && data.activeDeviceId.size() >= 1 && data.activeDeviceId.size() <= 128 &&
-             (!('boundDeviceId' in data) || (data.boundDeviceId is string && data.boundDeviceId.size() >= 1 && data.boundDeviceId.size() <= 128)) &&
-             (!('activeSessionToken' in data) || (data.activeSessionToken is string && data.activeSessionToken.size() >= 1 && data.activeSessionToken.size() <= 128)) &&
+             (!('boundDeviceId' in data) || data.boundDeviceId == null || (data.boundDeviceId is string && data.boundDeviceId.size() >= 1 && data.boundDeviceId.size() <= 128)) &&
+             (!('activeSessionToken' in data) || data.activeSessionToken == null || (data.activeSessionToken is string && data.activeSessionToken.size() >= 1 && data.activeSessionToken.size() <= 128)) &&
              (!('serverPing' in data) || data.serverPing == null || (data.serverPing is timestamp && data.serverPing <= request.time)) &&
-             (data.planType == 'none' || data.planType == 'trial' || isValidId(data.planType)) &&
-             data.hasUsedTrial is bool &&
-             (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp) &&
-             (!('activatedCode' in data) || (data.activatedCode is string && isValidId(data.activatedCode))) &&
-             (!('lastApprovedRequestId' in data) || (data.lastApprovedRequestId is string && isValidId(data.lastApprovedRequestId))) &&
-             data.createdAt is timestamp;
+             (data.planType is string && data.planType.size() >= 1 && data.planType.size() <= 128) &&
+             (!('hasUsedTrial' in data) || data.hasUsedTrial is bool) &&
+             (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp || data.expiresAt is int || data.expiresAt is string) &&
+             (!('activatedCode' in data) || data.activatedCode == null || (data.activatedCode is string && isValidId(data.activatedCode))) &&
+             (!('lastApprovedRequestId' in data) || data.lastApprovedRequestId == null || (data.lastApprovedRequestId is string && isValidId(data.lastApprovedRequestId))) &&
+             (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
     }
 
     function isValidPaymentRequestCreate(data) {
@@ -87,30 +87,31 @@ service cloud.firestore {
       return commonValid && (nagadBkashValid || binanceValid);
     }
 
+    function isApprovedStatusValue(val) {
+      return val is string &&
+             val.lower() in ['approved', 'accepted', 'active', 'verified', 'completed', 'complete', 'success', 'paid', 'done'];
+    }
+
     function isValidPaymentRequestAdminUpdate(data, prev) {
-      return data.uid == prev.uid &&
-             data.userEmail == prev.userEmail &&
-             data.packageType == prev.packageType &&
-             data.amount == prev.amount &&
-             (!('durationDays' in prev) ? !('durationDays' in data) : data.durationDays == prev.durationDays) &&
-             (!('amountBdt' in prev) ? !('amountBdt' in data) : data.amountBdt == prev.amountBdt) &&
-             (!('amountUsd' in prev) ? !('amountUsd' in data) : data.amountUsd == prev.amountUsd) &&
-             (!('amountCents' in prev) ? !('amountCents' in data) : data.amountCents == prev.amountCents) &&
-             data.paymentMethod == prev.paymentMethod &&
-             (!('senderNumber' in prev) ? !('senderNumber' in data) : data.senderNumber == prev.senderNumber) &&
-             (!('trxId' in prev) ? !('trxId' in data) : data.trxId == prev.trxId) &&
-             (!('binanceReceiverId' in prev) ? !('binanceReceiverId' in data) : data.binanceReceiverId == prev.binanceReceiverId) &&
-             (!('senderBinanceId' in prev) ? !('senderBinanceId' in data) : data.senderBinanceId == prev.senderBinanceId) &&
-             (!('screenshotBase64' in prev) ? !('screenshotBase64' in data) : data.screenshotBase64 == prev.screenshotBase64) &&
-             data.createdAt == prev.createdAt &&
-             data.status in ['pending', 'approved', 'accepted', 'active', 'verified', 'completed', 'success', 'rejected', 'declined'] &&
-             (!('rejectReason' in data) || data.rejectReason == null || (data.rejectReason is string && data.rejectReason.size() <= 300)) &&
-             data.diff(prev).affectedKeys().hasAny(['status']) &&
-             data.diff(prev).affectedKeys().hasOnly(['status', 'rejectReason', 'approvedAt', 'acceptedAt', 'verifiedAt', 'updatedAt', 'approvedBy', 'expiresAt']);
+      return (!('uid' in prev) || !('uid' in data) || data.uid == prev.uid) &&
+             (!('createdAt' in prev) || !('createdAt' in data) || data.createdAt == prev.createdAt) &&
+             (!('rejectReason' in data) || data.rejectReason == null || (data.rejectReason is string && data.rejectReason.size() <= 500));
+    }
+
+    function isApprovedPaymentDocValid(reqDoc, userId) {
+      return (
+        ('uid' in reqDoc && reqDoc.uid == userId) ||
+        ('userId' in reqDoc && reqDoc.userId == userId) ||
+        ('userEmail' in reqDoc && request.auth.token.email != null && reqDoc.userEmail == request.auth.token.email)
+      ) && (
+        ('status' in reqDoc && isApprovedStatusValue(reqDoc.status)) ||
+        ('paymentStatus' in reqDoc && isApprovedStatusValue(reqDoc.paymentStatus)) ||
+        ('approved' in reqDoc && reqDoc.approved == true) ||
+        ('isApproved' in reqDoc && reqDoc.isApproved == true)
+      );
     }
 
     function isValidApprovedPaymentUserSync(data, prev, userId) {
-      let reqDoc = get(/databases/$(database)/documents/payment_requests/$(data.lastApprovedRequestId)).data;
       return data.diff(prev).affectedKeys().hasAny(['planType', 'expiresAt']) &&
              data.diff(prev).affectedKeys().hasOnly(['planType', 'expiresAt', 'lastApprovedRequestId']) &&
              isValidId(data.planType) &&
@@ -121,8 +122,10 @@ service cloud.firestore {
              'lastApprovedRequestId' in data &&
              isValidId(data.lastApprovedRequestId) &&
              exists(/databases/$(database)/documents/payment_requests/$(data.lastApprovedRequestId)) &&
-             (('uid' in reqDoc && reqDoc.uid == userId) || ('userId' in reqDoc && reqDoc.userId == userId)) &&
-             reqDoc.status in ['approved', 'accepted', 'active', 'verified', 'completed', 'success'];
+             isApprovedPaymentDocValid(
+               get(/databases/$(database)/documents/payment_requests/$(data.lastApprovedRequestId)).data,
+               userId
+             );
     }
 
     function isValidActivationCodeDoc(data) {
@@ -146,7 +149,7 @@ service cloud.firestore {
     }
 
     function isValidTrialClaimUpdate(data, prev) {
-      return prev.hasUsedTrial == false &&
+      return (!('hasUsedTrial' in prev) || prev.hasUsedTrial == false) &&
              data.diff(prev).affectedKeys().hasOnly(['hasUsedTrial', 'planType', 'expiresAt']) &&
              data.hasUsedTrial == true &&
              data.planType == 'trial' &&
@@ -180,45 +183,48 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
 
-      allow create: if isValidId(userId) &&
-                       isOwner(userId) &&
-                       incoming().keys().hasAll(['email', 'activeDeviceId', 'planType', 'hasUsedTrial', 'createdAt']) &&
-                       incoming().keys().hasOnly(['email', 'name', 'boundDeviceId', 'activeDeviceId', 'activeSessionToken', 'planType', 'hasUsedTrial', 'createdAt', 'expiresAt', 'serverPing']) &&
-                       (!('boundDeviceId' in incoming()) || incoming().boundDeviceId == incoming().activeDeviceId) &&
-                       incoming().planType == 'none' &&
-                       incoming().hasUsedTrial == false &&
-                       (!('expiresAt' in incoming()) || incoming().expiresAt == null) &&
-                       incoming().createdAt <= request.time &&
-                       isValidUserSchema(incoming());
+      allow create: if isValidId(userId) && (
+                       isAdmin() || (
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['email', 'activeDeviceId', 'planType', 'hasUsedTrial', 'createdAt']) &&
+                         incoming().keys().hasOnly(['email', 'name', 'boundDeviceId', 'activeDeviceId', 'activeSessionToken', 'planType', 'hasUsedTrial', 'createdAt', 'expiresAt', 'serverPing']) &&
+                         (!('boundDeviceId' in incoming()) || incoming().boundDeviceId == incoming().activeDeviceId) &&
+                         incoming().planType == 'none' &&
+                         incoming().hasUsedTrial == false &&
+                         (!('expiresAt' in incoming()) || incoming().expiresAt == null) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidUserSchema(incoming())
+                       )
+                     );
+
+      allow update: if isValidId(userId) && isAdmin();
 
       allow update: if isValidId(userId) &&
+                       isOwner(userId) &&
                        isValidUserSchema(incoming()) &&
-                       incoming().createdAt == existing().createdAt && (
-                         isAdmin() || (
-                           isOwner(userId) &&
-                           incoming().email == existing().email && (
-                             // Action 1: Update single-device lock & session fields on login/re-login (boundDeviceId immutable once set)
+                       (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                       incoming().email == existing().email && (
+                         // Action 1: Update single-device lock & session fields on login/re-login (boundDeviceId immutable once set)
+                         (
+                           incoming().diff(existing()).affectedKeys().hasAny(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name']) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name']) &&
+                           (
+                             !('boundDeviceId' in existing()) ||
+                             existing().boundDeviceId == null ||
+                             existing().boundDeviceId == '' ||
                              (
-                               incoming().diff(existing()).affectedKeys().hasAny(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name']) &&
-                               incoming().diff(existing()).affectedKeys().hasOnly(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name']) &&
-                               (
-                                 !('boundDeviceId' in existing()) ||
-                                 existing().boundDeviceId == null ||
-                                 existing().boundDeviceId == '' ||
-                                 (
-                                   (!('boundDeviceId' in incoming()) || incoming().boundDeviceId == existing().boundDeviceId) &&
-                                   incoming().activeDeviceId == existing().boundDeviceId
-                                 )
-                               )
-                             ) ||
-                             // Action 2: Claim one-time 5-hour trial atomically with trial_devices/{deviceId}
-                             isValidTrialClaimUpdate(incoming(), existing()) ||
-                             // Action 3: Redeem valid activation code atomically
-                             isValidCodeRedeemUserUpdate(incoming(), existing()) ||
-                             // Action 4: Sync approved payment request atomically
-                             isValidApprovedPaymentUserSync(incoming(), existing(), userId)
+                               (!('boundDeviceId' in incoming()) || incoming().boundDeviceId == existing().boundDeviceId) &&
+                               incoming().activeDeviceId == existing().boundDeviceId
+                             )
                            )
-                         )
+                         ) ||
+                         // Action 2: Claim one-time 5-hour trial atomically with trial_devices/{deviceId}
+                         isValidTrialClaimUpdate(incoming(), existing()) ||
+                         // Action 3: Redeem valid activation code atomically
+                         isValidCodeRedeemUserUpdate(incoming(), existing()) ||
+                         // Action 4: Sync approved payment request atomically
+                         isValidApprovedPaymentUserSync(incoming(), existing(), userId)
                        );
 
       allow delete: if false;

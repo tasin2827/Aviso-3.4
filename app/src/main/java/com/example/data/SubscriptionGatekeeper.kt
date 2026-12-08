@@ -173,6 +173,7 @@ class SubscriptionGatekeeper(
               }
             }.getOrNull()
 
+          var effectiveProfile = freshProfile
           if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
             runCatching {
               subscriptionRepository.syncApprovedPaymentToUserProfile(
@@ -180,13 +181,16 @@ class SubscriptionGatekeeper(
                 freshReq,
                 freshPackages ?: _gateState.value.packages,
               )
+              subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()?.let {
+                effectiveProfile = it
+              }
             }
           }
 
           _gateState.update { cur ->
             cur.copy(
               isLoading = false,
-              userProfile = freshProfile ?: cur.userProfile,
+              userProfile = effectiveProfile ?: cur.userProfile,
               latestPaymentRequest = freshReq ?: cur.latestPaymentRequest,
               packages = freshPackages ?: cur.packages,
               trialAvailableForDevice = !deviceUsed,
@@ -358,6 +362,14 @@ class SubscriptionGatekeeper(
       scope.launch(Dispatchers.IO) {
         runCatching {
           subscriptionRepository.syncApprovedPaymentToUserProfile(uid, latestReq, currentPackages)
+          val updatedProfile =
+            withTimeoutOrNull(4_500L) {
+              subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
+            }
+          if (updatedProfile != null) {
+            _gateState.update { cur -> cur.copy(userProfile = updatedProfile) }
+          }
+          recomputePlanWindow()
         }
       }
     }
@@ -373,7 +385,24 @@ class SubscriptionGatekeeper(
 
     // 1. Profile-based subscription window
     val profilePlan = PlanType.fromRaw(profile?.planType)
-    val profileExpiresMs = profile?.expiresAt?.toDate()?.time
+    val explicitProfileExpiresMs = profile?.expiresAt?.toDate()?.time?.takeIf { it > 0L }
+    val profileExpiresMs =
+      if (profilePlan == PlanType.NONE) {
+        null
+      } else if (explicitProfileExpiresMs != null) {
+        explicitProfileExpiresMs
+      } else {
+        // Admin directly set planType/status on users/{uid} without writing an expiresAt timestamp
+        val fallbackDays =
+          profile?.durationDays?.takeIf { it > 0 }
+            ?: if (profilePlan == PlanType.TRIAL) 0 else cur.packages.forType(profile?.planType ?: "15d").durationDays
+        if (fallbackDays > 0) {
+          val startMs = profile?.updatedAt?.toDate()?.time?.takeIf { it > 0L } ?: evalNowMs
+          startMs + fallbackDays * 86_400_000L
+        } else {
+          null
+        }
+      }
     val profileRemaining =
       if (profileExpiresMs != null && profileExpiresMs > 0L && profilePlan != PlanType.NONE) {
         (profileExpiresMs - evalNowMs).coerceAtLeast(0L)
@@ -381,7 +410,7 @@ class SubscriptionGatekeeper(
         0L
       }
 
-    // 2. Approved payment request self-healing window (supports approved/accepted/active/verified/completed/success)
+    // 2. Approved payment request self-healing window (supports approved/accepted/active/verified/completed/complete/success/paid/done)
     val isReqApproved =
       latestReq != null && PaymentStatus.fromRaw(latestReq.status) == PaymentStatus.APPROVED
     val reqPlan =
@@ -394,23 +423,9 @@ class SubscriptionGatekeeper(
         PlanType.NONE
       }
 
-    val explicitReqExpiresMs = latestReq?.expiresAt?.toDate()?.time
     val reqExpiresMs =
       if (isReqApproved) {
-        if (explicitReqExpiresMs != null && explicitReqExpiresMs > 0L) {
-          explicitReqExpiresMs
-        } else {
-          val durationDays =
-            latestReq?.durationDays?.takeIf { it > 0 }
-              ?: cur.packages.forType(latestReq?.packageType ?: "15d").durationDays
-          val reqDurationMs = durationDays * 86_400_000L
-          val reqStartMs =
-            latestReq?.approvedAt?.toDate()?.time
-              ?: latestReq?.updatedAt?.toDate()?.time
-              ?: latestReq?.createdAt?.toDate()?.time
-              ?: evalNowMs
-          reqStartMs + reqDurationMs
-        }
+        subscriptionRepository.computeApprovedRequestExpiresAtMs(latestReq!!, evalNowMs, cur.packages)
       } else {
         null
       }
@@ -431,7 +446,7 @@ class SubscriptionGatekeeper(
       requestAlreadySyncedToProfile &&
         (
           profilePlan == PlanType.NONE ||
-            (hasValidServerClock && profileExpiresMs != null && profileExpiresMs > 0L && profileExpiresMs <= trueServerMs!!)
+            (hasValidServerClock && explicitProfileExpiresMs != null && explicitProfileExpiresMs <= trueServerMs!!)
           )
     val (effectivePlan, effectiveRemaining, effectiveRawPlan) =
       if (adminExplicitlyRevoked) {
@@ -477,9 +492,9 @@ class SubscriptionGatekeeper(
 
     val verifiedExpiresAtMs =
       if (adminExplicitlyRevoked) {
-        profileExpiresMs ?: 0L
+        explicitProfileExpiresMs ?: 0L
       } else {
-        maxOf(profileExpiresMs ?: 0L, reqExpiresMs ?: 0L)
+        maxOf(explicitProfileExpiresMs ?: 0L, reqExpiresMs ?: 0L)
       }
     val trueNowMs = trueServerMs ?: 0L
     // ONLY treat as expired when true server clock (> 0L) AND verified expiration timestamp (> 0L)
@@ -530,20 +545,7 @@ class SubscriptionGatekeeper(
       latestReq != null && PaymentStatus.fromRaw(latestReq.status) == PaymentStatus.APPROVED
     val reqExpiresMs =
       if (isReqApproved) {
-        val explicit = latestReq?.expiresAt?.toDate()?.time?.takeIf { it > 0L }
-        if (explicit != null) {
-          explicit
-        } else {
-          val durationDays =
-            latestReq?.durationDays?.takeIf { it > 0 }
-              ?: gateSnapshot.packages.forType(latestReq?.packageType ?: "15d").durationDays
-          val reqStartMs =
-            latestReq?.approvedAt?.toDate()?.time
-              ?: latestReq?.updatedAt?.toDate()?.time
-              ?: latestReq?.createdAt?.toDate()?.time
-              ?: 0L
-          if (reqStartMs > 0L && durationDays > 0) reqStartMs + durationDays * 86_400_000L else 0L
-        }
+        subscriptionRepository.computeApprovedRequestExpiresAtMs(latestReq!!, evalNowMs, gateSnapshot.packages)
       } else {
         0L
       }
@@ -711,6 +713,7 @@ class SubscriptionGatekeeper(
       val freshProfile = subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
       val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid, email).getOrNull()
 
+      var effectiveProfile = freshProfile
       if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
         runCatching {
           subscriptionRepository.syncApprovedPaymentToUserProfile(
@@ -718,13 +721,16 @@ class SubscriptionGatekeeper(
             freshReq,
             freshPackages ?: _gateState.value.packages,
           )
+          subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()?.let {
+            effectiveProfile = it
+          }
         }
       }
 
       _gateState.update { cur ->
         cur.copy(
           isBusy = false,
-          userProfile = freshProfile ?: cur.userProfile,
+          userProfile = effectiveProfile ?: cur.userProfile,
           latestPaymentRequest = freshReq ?: cur.latestPaymentRequest,
           packages = freshPackages ?: cur.packages,
           trialAvailableForDevice = !deviceUsed,
@@ -815,6 +821,7 @@ class SubscriptionGatekeeper(
         val freshPackages = subscriptionRepository.fetchPackagesFromServer()
         val freshProfile = subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()
         val freshReq = subscriptionRepository.fetchLatestPaymentRequestFromServer(uid, email).getOrNull()
+        var effectiveProfile = freshProfile
         if (freshReq != null && PaymentStatus.fromRaw(freshReq.status) == PaymentStatus.APPROVED) {
           runCatching {
             subscriptionRepository.syncApprovedPaymentToUserProfile(
@@ -822,11 +829,14 @@ class SubscriptionGatekeeper(
               freshReq,
               freshPackages ?: _gateState.value.packages,
             )
+            subscriptionRepository.fetchUserProfileFromServer(uid).getOrNull()?.let {
+              effectiveProfile = it
+            }
           }
         }
         _gateState.update { state ->
           state.copy(
-            userProfile = freshProfile ?: state.userProfile,
+            userProfile = effectiveProfile ?: state.userProfile,
             latestPaymentRequest = freshReq ?: state.latestPaymentRequest,
             packages = freshPackages ?: state.packages,
             trialAvailableForDevice = !deviceUsed,

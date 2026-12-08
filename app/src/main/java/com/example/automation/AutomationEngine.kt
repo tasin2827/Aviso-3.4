@@ -1076,11 +1076,9 @@ class AutomationEngine(
         val cy = locJson.optDouble("centerY", 0.0).toFloat()
         val vw = locJson.optDouble("vw", 0.0).toFloat()
         val vh = locJson.optDouble("vh", 0.0).toFloat()
-        val tapped = webViewManager.performNativeTap(0, cx, cy, vw, vh)
-        if (tapped) {
-          webViewManager.evaluateJs(0, AvisoJsScripts.MARK_LOCKED_YT_CONFIRM_CLICKED, timeoutMs = 600L)
-        } else {
-          webViewManager.evaluateJs(0, AvisoJsScripts.CLICK_LOCKED_YT_CONFIRM_ONCE)
+        val domClickRes = webViewManager.evaluateJs(0, AvisoJsScripts.CLICK_LOCKED_YT_CONFIRM_ONCE)
+        if (!domClickRes.startsWith("clicked") && cx > 0f && cy > 0f) {
+          webViewManager.performNativeTap(0, cx, cy, vw, vh)
         }
 
         if (isContinue) {
@@ -1092,8 +1090,8 @@ class AutomationEngine(
           continue
         }
 
-        log(LogLevel.STATE, "[YT DEBUG] Active task confirmed ('${locJson.optString("text", "Подтвердить просмотр")}') -> waiting 2.5s for credit")
-        awaitConfirmAjaxSettled(0, locateConfirmScript)
+        log(LogLevel.STATE, "[YT DEBUG] Clicked '${locJson.optString("text", "Подтвердить просмотр")}' -> verifying confirm & balance")
+        val confirmSettled = awaitConfirmAjaxSettled(0, locateConfirmScript, cx, cy, vw, vh)
         setStateLabel(EngineStatus.RUNNING, "[YT DEBUG] Refreshing Tab 1 after confirm...")
         val prevCommitSeq = webViewManager.mainCommitSeq.value
         val prevReloadSeq = webViewManager.mainLoadSeq.value
@@ -1101,34 +1099,38 @@ class AutomationEngine(
         webViewManager.reload(0)
 
         val afterInfo = awaitMainPostReload(mode, prevCommitSeq, prevReloadSeq)
-        val newBalance = afterInfo?.optDouble("balanceRub", -1.0) ?: -1.0
-        val delta =
-          if (newBalance >= 0.0 && prevBalance > 0.0 && newBalance >= prevBalance) {
-            (newBalance - prevBalance).coerceAtMost(5.0)
-          } else {
-            0.0
-          }
+        if (confirmSettled) {
+          val newBalance = afterInfo?.optDouble("balanceRub", -1.0) ?: -1.0
+          val delta =
+            if (newBalance >= 0.0 && prevBalance > 0.0 && newBalance >= prevBalance) {
+              (newBalance - prevBalance).coerceAtMost(5.0)
+            } else {
+              0.0
+            }
 
-        _uiState.update { cur ->
-          cur.copy(
-            balanceRub = if (newBalance >= 0.0) newBalance else cur.balanceRub,
-            sessionTasks = cur.sessionTasks + 1,
-            sessionEarningsRub = cur.sessionEarningsRub + delta,
-          )
-        }
-        scope.launch {
-          if (newBalance >= 0.0) {
-            runCatching { settingsRepository.saveLastBalance(newBalance) }
+          _uiState.update { cur ->
+            cur.copy(
+              balanceRub = if (newBalance >= 0.0) newBalance else cur.balanceRub,
+              sessionTasks = cur.sessionTasks + 1,
+              sessionEarningsRub = cur.sessionEarningsRub + delta,
+            )
           }
-          runCatching { statsRepository.recordTaskCompletion(delta) }
+          scope.launch {
+            if (newBalance >= 0.0) {
+              runCatching { settingsRepository.saveLastBalance(newBalance) }
+            }
+            runCatching { statsRepository.recordTaskCompletion(delta) }
+          }
+          val balStr =
+            if (newBalance >= 0.0) String.format(Locale.US, "%.2f", newBalance)
+            else String.format(Locale.US, "%.2f", prevBalance)
+          val deltaStr = String.format(Locale.US, "%.3f", delta)
+          log(LogLevel.SUCCESS, "Task confirmed! Balance: $balStr ₽ (+$deltaStr ₽)")
+        } else {
+          log(LogLevel.WARN, "[YT WARN] Confirm button did not clear after click -> refreshed Tab 1 cleanly")
         }
         syncReturnToYouTubeMainTab(resetTaskProgress = true)
-        val balStr =
-          if (newBalance >= 0.0) String.format(Locale.US, "%.2f", newBalance)
-          else String.format(Locale.US, "%.2f", prevBalance)
-        val deltaStr = String.format(Locale.US, "%.3f", delta)
-        log(LogLevel.SUCCESS, "Task confirmed! Balance: $balStr ₽ (+$deltaStr ₽)")
-        return true to afterInfo
+        return confirmSettled to afterInfo
       }
 
       if (poll % 3 == 0) {
@@ -1181,10 +1183,10 @@ class AutomationEngine(
     val raw =
       webViewManager.evaluateJs(
         1,
-        """(function(){try{var u=location.href||'';if(!u||u==='about:blank')return 'blank';var t=(document.body&&document.body.innerText||'').trim();var m=!!document.querySelector('video,iframe');return (t.length===0&&!m)?'blank':'ok';}catch(e){return 'blank';}})()""",
+        """(function(){try{var u=location.href||'';if(!u||u==='about:blank')return 'blank';if(u.indexOf('http')===0&&document.readyState!=='complete')return 'loading';var t=(document.body&&document.body.innerText||'').trim();var m=!!document.querySelector('video,iframe');return (t.length===0&&!m)?'blank':'ok';}catch(e){return 'blank';}})()""",
         timeoutMs = 1_000L,
       )
-    return raw != "ok"
+    return raw == "blank"
   }
 
   private suspend fun recoverBlankTab2OnTab1(activeRowId: String) {
@@ -1372,6 +1374,7 @@ class AutomationEngine(
       }
 
       var tab2HasSeenContent = false
+      var tab2SawHttpUrl = webViewManager.viewerUrl.value.startsWith("http", ignoreCase = true)
       var blankWatchStartMs: Long? = null
       suspend fun checkBlankTab2Exceeded6s(): Boolean {
         if (activeTab != 1 || tab2HasSeenContent) return false
@@ -1379,11 +1382,16 @@ class AutomationEngine(
           blankWatchStartMs = null
           return false
         }
+        val curViewerUrl = webViewManager.viewerUrl.value
+        if (!tab2SawHttpUrl && curViewerUrl.startsWith("http", ignoreCase = true)) {
+          tab2SawHttpUrl = true
+          blankWatchStartMs = SystemClock.elapsedRealtime()
+        }
         if (isTab2BlankOrEmpty()) {
           val nowMs = SystemClock.elapsedRealtime()
-          val startMs = blankWatchStartMs ?: taskClickedAtMs.also { blankWatchStartMs = it }
-          if (nowMs - startMs > 6_000L) {
-            log(LogLevel.WARN, "[YT WARN] Tab 2 stayed about:blank / empty > 6s -> returning to Tab 1")
+          val startMs = blankWatchStartMs ?: nowMs.also { blankWatchStartMs = it }
+          if (nowMs - startMs > 9_000L) {
+            log(LogLevel.WARN, "[YT WARN] Tab 2 stayed about:blank / empty > 9s -> returning to Tab 1")
             recoverBlankTab2OnTab1(activeRowId)
             return true
           }
@@ -1432,12 +1440,12 @@ class AutomationEngine(
         if (stepJson != null && !isStepBlank) {
           tab2HasSeenContent = true
         } else if (activeTab == 1 && !tab2HasSeenContent && stepJson != null) {
-          val startMs = blankWatchStartMs ?: taskClickedAtMs.also { blankWatchStartMs = it }
-          if (SystemClock.elapsedRealtime() - startMs > 6_000L &&
+          val startMs = blankWatchStartMs ?: SystemClock.elapsedRealtime().also { blankWatchStartMs = it }
+          if (SystemClock.elapsedRealtime() - startMs > 9_000L &&
             !isPausedForCaptcha &&
             captchaAlertManager?.isPausedForCaptcha() != true
           ) {
-            log(LogLevel.WARN, "[YT WARN] Tab 2 stayed about:blank / empty > 6s -> returning to Tab 1")
+            log(LogLevel.WARN, "[YT WARN] Tab 2 stayed about:blank / empty > 9s -> returning to Tab 1")
             recoverBlankTab2OnTab1(activeRowId)
             return@withLock null
           }
@@ -1591,10 +1599,10 @@ class AutomationEngine(
             val playBtnY = inspectJson?.optDouble("playBtnCenterY", 0.0)?.toFloat() ?: 0f
             val playerX = inspectJson?.optDouble("playerCenterX", 0.0)?.toFloat() ?: 0f
             val playerY = inspectJson?.optDouble("playerCenterY", 0.0)?.toFloat() ?: 0f
-            val tapX = if (playBtnX > 0f) playBtnX else playerX
-            val tapY = if (playBtnY > 0f) playBtnY else playerY
+            val tapX = if (playBtnX > 0f) playBtnX else if (videoPaused) playerX else 0f
+            val tapY = if (playBtnY > 0f) playBtnY else if (videoPaused) playerY else 0f
             val nowTapMs = SystemClock.elapsedRealtime()
-            if ((videoPaused || currentTime <= 0.0) && tapX > 0f && tapY > 0f && (nowTapMs - lastPlayTapMs >= 1_500L)) {
+            if ((videoPaused || playBtnX > 0f) && tapX > 0f && tapY > 0f && (nowTapMs - lastPlayTapMs >= 1_500L)) {
               lastPlayTapMs = nowTapMs
               val tapped =
                 webViewManager.performNativeTap(activeTab, tapX, tapY, vw, vh) ||
@@ -1740,11 +1748,9 @@ class AutomationEngine(
           val cy = locJson.optDouble("centerY", 0.0).toFloat()
           val vw = locJson.optDouble("vw", 0.0).toFloat()
           val vh = locJson.optDouble("vh", 0.0).toFloat()
-          val tapped = webViewManager.performNativeTap(0, cx, cy, vw, vh)
-          if (tapped) {
-            webViewManager.evaluateJs(0, AvisoJsScripts.MARK_LOCKED_YT_CONFIRM_CLICKED, timeoutMs = 600L)
-          } else {
-            webViewManager.evaluateJs(0, AvisoJsScripts.CLICK_LOCKED_YT_CONFIRM_ONCE)
+          val domClickRes = webViewManager.evaluateJs(0, AvisoJsScripts.CLICK_LOCKED_YT_CONFIRM_ONCE)
+          if (!domClickRes.startsWith("clicked") && cx > 0f && cy > 0f) {
+            webViewManager.performNativeTap(0, cx, cy, vw, vh)
           }
           if (isContinue) {
             log(LogLevel.STATE, "[YT DEBUG] Clicked 'продолжить просмотр' -> switching Tab 1 hidden=true for 3.5s")
@@ -1753,9 +1759,8 @@ class AutomationEngine(
             webViewManager.setMainTabFocused(true)
             continue
           }
-          confirmedOnMain = true
-          log(LogLevel.STATE, "[STATE 7] Clicked '${locJson.optString("text", "Подтвердить просмотр")}' once -> waiting 2.5s for credit")
-          awaitConfirmAjaxSettled(0, locateConfirmScript)
+          log(LogLevel.STATE, "[STATE 7] Clicked '${locJson.optString("text", "Подтвердить просмотр")}' once -> verifying confirm & credit")
+          confirmedOnMain = awaitConfirmAjaxSettled(0, locateConfirmScript, cx, cy, vw, vh)
           break
         }
 
@@ -2261,9 +2266,14 @@ class AutomationEngine(
   private suspend fun awaitConfirmAjaxSettled(
     tabIndex: Int,
     locateConfirmScript: String,
-  ) {
+    fallbackTapCx: Float = 0f,
+    fallbackTapCy: Float = 0f,
+    fallbackVw: Float = 0f,
+    fallbackVh: Float = 0f,
+  ): Boolean {
     val startedAt = SystemClock.elapsedRealtime()
     var confirmCleared = false
+    var nativeFallbackAttempted = false
     while (!shouldStopDueToTimer()) {
       val elapsedMs = SystemClock.elapsedRealtime() - startedAt
       if (!confirmCleared) {
@@ -2275,16 +2285,26 @@ class AutomationEngine(
             !stillJson.optBoolean("isContinue", false)
         if (!stillActive) {
           confirmCleared = true
+        } else if (!nativeFallbackAttempted && elapsedMs >= 650L) {
+          nativeFallbackAttempted = true
+          val tapX = stillJson?.optDouble("centerX", 0.0)?.toFloat()?.takeIf { it > 0f } ?: fallbackTapCx
+          val tapY = stillJson?.optDouble("centerY", 0.0)?.toFloat()?.takeIf { it > 0f } ?: fallbackTapCy
+          val tapVw = stillJson?.optDouble("vw", 0.0)?.toFloat()?.takeIf { it > 0f } ?: fallbackVw
+          val tapVh = stillJson?.optDouble("vh", 0.0)?.toFloat()?.takeIf { it > 0f } ?: fallbackVh
+          if (tapX > 0f && tapY > 0f) {
+            webViewManager.performNativeTap(tabIndex, tapX, tapY, tapVw, tapVh)
+          }
         }
       }
-      if (confirmCleared && elapsedMs >= 2_500L) {
-        return
+      if (confirmCleared && elapsedMs >= 1_800L) {
+        return true
       }
-      if (elapsedMs >= 3_000L) {
-        return
+      if (elapsedMs >= 4_000L) {
+        return confirmCleared
       }
       delay(180L)
     }
+    return confirmCleared
   }
 
   private suspend fun inspectMainPageWithWait(

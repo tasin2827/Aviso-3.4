@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "name": "Aviso Pro Automation",
+  "version": "1.0.0",
+  "description": "Aviso Pro YouTube & Surfing automation extension with playback-gated timer, NordVPN/Proxy support, and Captcha Alarm.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "proxy",
+    "webRequest",
+    "webRequestAuthProvider",
+    "notifications",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "https://aviso.bz/*",
+    "https://*.aviso.bz/*",
+    "https://*.youtube.com/*",
+    "https://youtu.be/*",
+    "https://api.nordvpn.com/*",
+    "https://identitytoolkit.googleapis.com/*",
+    "https://securetoken.googleapis.com/*",
+    "https://firestore.googleapis.com/*",
+    "https://*/*"
+  ],
+  "action": {
+    "default_title": "Aviso Pro Automation",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://aviso.bz/*",
+        "https://*.aviso.bz/*"
+      ],
+      "js": [
+        "content-aviso.js",
+        "content-captcha.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://youtu.be/*"
+      ],
+      "js": [
+        "content-youtube.js",
+        "content-captcha.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://*/*"
+      ],
+      "js": [
+        "content-captcha.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

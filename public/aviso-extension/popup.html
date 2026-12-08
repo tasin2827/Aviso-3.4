@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aviso Pro Automation</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="logo-dot">⚡</div>
+          <div>
+            <div class="brand-title">Aviso Pro</div>
+            <div class="brand-sub">MV3 Dual Engine</div>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span id="planBadge" class="badge badge-muted">Offline</span>
+          <button id="logoutBtn" class="icon-btn hidden" title="Logout">⏻</button>
+        </div>
+      </header>
+
+      <div id="configWarning" class="alert alert-warn hidden">
+        Update <code>config.js</code> with your Firebase Web API Key &amp; Project ID.
+      </div>
+
+      <div id="captchaBanner" class="alert alert-danger hidden">
+        <div>
+          <strong>CAPTCHA DETECTED!</strong> Solve captcha in active tab.
+        </div>
+        <button id="resumeCaptchaBtn" class="mini-btn">Resume</button>
+      </div>
+
+      <!-- Auth Screen -->
+      <section id="authSection" class="card">
+        <h2 class="section-title">Sign In to Extension</h2>
+        <p class="muted-note">
+          Use your Aviso Pro Portal Email &amp; Password (single-device locked).
+        </p>
+        <form id="loginForm" class="stack">
+          <input id="loginEmail" type="email" placeholder="Email address" required />
+          <input id="loginPassword" type="password" placeholder="Password" required />
+          <div id="authError" class="alert alert-danger hidden"></div>
+          <button id="loginSubmitBtn" type="submit" class="btn-cyber">Sign In &amp; Verify Plan</button>
+        </form>
+      </section>
+
+      <!-- Main Automation Dashboard -->
+      <section id="mainSection" class="stack hidden">
+        <!-- Plan Bar -->
+        <div class="card row-between compact">
+          <div>
+            <div id="userEmailText" class="email-label">—</div>
+            <div id="expiryText" class="muted-note">Checking license...</div>
+          </div>
+          <button id="refreshLicenseBtn" class="mini-btn" title="Re-verify server time">↻ Sync</button>
+        </div>
+
+        <!-- Live Countdown Card -->
+        <div class="card live-card">
+          <div class="row-between">
+            <span id="liveStatusPill" class="status-pill status-idle">IDLE</span>
+            <span id="countdownText" class="countdown-num">0.0s / 0s</span>
+          </div>
+          <div class="task-caption" id="taskCaption">Ready to start YouTube &amp; Surfing</div>
+          <div class="progress-track">
+            <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="stats-grid">
+            <div class="stat-box">
+              <div class="stat-label">YT Done</div>
+              <div id="ytCountVal" class="stat-val">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Surf Done</div>
+              <div id="surfCountVal" class="stat-val">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Balance</div>
+              <div id="balanceVal" class="stat-val accent">0.00 ₽</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Controls: Hour Lock + Start / Hold 2s Stop -->
+        <div class="card stack">
+          <div class="row-between">
+            <label class="field-label" for="hourSelect">Hour Timer Lock</label>
+            <span id="sessionRemainingLabel" class="muted-note">∞ Non-Stop</span>
+          </div>
+          <select id="hourSelect">
+            <option value="1h">1 Hour</option>
+            <option value="2h">2 Hours</option>
+            <option value="4h">4 Hours</option>
+            <option value="8h">8 Hours</option>
+            <option value="12h">12 Hours</option>
+            <option value="24h">24 Hours</option>
+            <option value="nonstop" selected>Non-Stop ∞</option>
+          </select>
+
+          <div class="toggles-row">
+            <button id="toggleYtBtn" type="button" class="toggle-chip active">YouTube: ON</button>
+            <button id="toggleSurfBtn" type="button" class="toggle-chip active">Surfing: ON</button>
+          </div>
+
+          <button id="startBtn" type="button" class="btn-cyber">▶ Start Automation</button>
+          <button id="stopHoldBtn" type="button" class="btn-stop hidden">
+            <span id="stopHoldFill" class="stop-fill"></span>
+            <span id="stopHoldLabel" class="stop-label">⏹ Hold 2s to Stop</span>
+          </button>
+        </div>
+
+        <!-- Proxy & NordVPN Section -->
+        <details class="card accordion">
+          <summary class="accordion-head">🌐 Proxy / NordVPN Settings</summary>
+          <div class="stack accordion-body">
+            <select id="proxyModeSelect">
+              <option value="direct">Direct (No Proxy)</option>
+              <option value="nordvpn">NordVPN (All Countries SSL :89)</option>
+              <option value="manual">Manual HTTP / SOCKS5 Proxy</option>
+            </select>
+
+            <div id="nordPanel" class="stack hidden">
+              <select id="nordCountrySelect">
+                <option value="">Loading NordVPN countries...</option>
+              </select>
+              <input id="nordUserInput" type="text" placeholder="NordVPN Service Username" />
+              <input id="nordPassInput" type="password" placeholder="NordVPN Service Password" />
+            </div>
+
+            <div id="manualProxyPanel" class="stack hidden">
+              <div class="grid-2">
+                <select id="manualTypeSelect">
+                  <option value="http">HTTP</option>
+                  <option value="socks5">SOCKS5</option>
+                </select>
+                <input id="manualPortInput" type="number" placeholder="Port" />
+              </div>
+              <input id="manualHostInput" type="text" placeholder="Host / IP" />
+              <div class="grid-2">
+                <input id="manualUserInput" type="text" placeholder="User (optional)" />
+                <input id="manualPassInput" type="password" placeholder="Pass (optional)" />
+              </div>
+            </div>
+
+            <button id="applyProxyBtn" type="button" class="mini-btn full-btn">Apply Proxy Config</button>
+          </div>
+        </details>
+
+        <!-- Captcha Volume + Logs -->
+        <div class="card stack">
+          <div class="row-between">
+            <label class="field-label" for="volumeSlider">Captcha Alarm Volume: <span id="volumePct">85%</span></label>
+            <button id="testSoundBtn" type="button" class="mini-btn">🔊 Test Sound</button>
+          </div>
+          <input id="volumeSlider" type="range" min="0" max="100" value="85" />
+        </div>
+
+        <div class="card stack">
+          <div class="row-between">
+            <span class="field-label">Live Console Logs</span>
+            <span class="muted-note">Auto-sync</span>
+          </div>
+          <div id="logsBox" class="logs-box"></div>
+        </div>
+      </section>
+    </div>
+
+    <script src="config.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

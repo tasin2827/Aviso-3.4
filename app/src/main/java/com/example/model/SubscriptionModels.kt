@@ -48,7 +48,7 @@ enum class PaymentStatus(val raw: String) {
 
   companion object {
     private val APPROVED_ALIASES =
-      setOf("approved", "accepted", "active", "verified", "completed", "success", "done")
+      setOf("approved", "accepted", "active", "verified", "completed", "complete", "success", "paid", "done")
     private val PENDING_ALIASES = setOf("pending", "processing", "waiting")
     private val REJECTED_ALIASES = setOf("rejected", "declined", "failed", "cancelled", "canceled")
 
@@ -78,6 +78,9 @@ data class UserProfile(
   val lastApprovedRequestId: String? = null,
   val activatedCode: String? = null,
   @ServerTimestamp val createdAt: Timestamp? = null,
+  val updatedAt: Timestamp? = null,
+  val durationDays: Int? = null,
+  val subscriptionStatus: String? = null,
 )
 
 @Keep

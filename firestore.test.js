@@ -1,10 +1,21 @@
+import { createRequire } from "node:module";
+import { test, before, after, beforeEach } from "node:test";
+import fs from "node:fs";
+
+const require = createRequire(import.meta.url);
 const {
   initializeTestEnvironment,
   assertFails,
   assertSucceeds,
-} = require("@firebase/rules-unit-testing");
-const { test, before, after, beforeEach } = require("node:test");
-const fs = require("node:fs");
+} = require(
+  require.resolve("@firebase/rules-unit-testing", {
+    paths: [
+      process.cwd(),
+      ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(":").filter(Boolean) : []),
+      "/usr/local/lib/node_modules",
+    ],
+  })
+);
 
 let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
@@ -455,3 +466,124 @@ test("dynamic packages & accepted payment sync: custom 60d package, subscription
     })
   );
 });
+
+test("admin approvals with mixed-case/alias statuses and extra metadata allow owner sync via uid, userId, or userEmail", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("admins").doc(ADMIN_UID).set({ role: "admin" });
+    await db.collection("users").doc(ALICE_UID).set({
+      email: "alice@example.com",
+      activeDeviceId: "dev_alice_1",
+      planType: "none",
+      hasUsedTrial: false,
+      createdAt: new Date(Date.now() - 5000),
+    });
+    await db.collection("payment_requests").doc("req_userid_paid").set({
+      userId: ALICE_UID,
+      packageType: "30d",
+      amount: 100,
+      durationDays: 30,
+      paymentMethod: "Nagad",
+      senderNumber: "01712345678",
+      trxId: "TRXPAID1",
+      status: "pending",
+      createdAt: new Date(Date.now() - 3000),
+    });
+    await db.collection("payment_requests").doc("req_email_completed").set({
+      userEmail: "alice@example.com",
+      packageType: "15d",
+      amount: 50,
+      durationDays: 15,
+      paymentMethod: "bKash",
+      senderNumber: "01812345678",
+      trxId: "TRXCOMP1",
+      status: "pending",
+      createdAt: new Date(Date.now() - 2000),
+    });
+  });
+
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com" }).firestore();
+
+  // Admin approves using mixed-case alias + custom admin fields
+  await assertSucceeds(
+    adminDb.collection("payment_requests").doc("req_userid_paid").update({
+      status: "Paid",
+      approved: true,
+      processedAt: new Date(),
+      adminNote: "Verified Nagad TRX",
+    })
+  );
+
+  await assertSucceeds(
+    adminDb.collection("payment_requests").doc("req_email_completed").update({
+      status: "Completed",
+      approvedAt: new Date(),
+    })
+  );
+
+  // Owner can sync via userId match + Paid status
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      planType: "30d",
+      expiresAt: new Date(Date.now() + 30 * 86400 * 1000),
+      lastApprovedRequestId: "req_userid_paid",
+    })
+  );
+
+  // Owner can sync via userEmail match + Completed status
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      planType: "15d",
+      expiresAt: new Date(Date.now() + 15 * 86400 * 1000),
+      lastApprovedRequestId: "req_email_completed",
+    })
+  );
+});
+
+test("admin direct user profile updates (numeric/null expiresAt, custom fields) keep owner session login working", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("admins").doc(ADMIN_UID).set({ role: "admin" });
+  });
+
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com" }).firestore();
+
+  // Admin creates user doc directly with numeric expiresAt & custom metadata
+  await assertSucceeds(
+    adminDb.collection("users").doc(ALICE_UID).set({
+      email: "alice@example.com",
+      activeDeviceId: "dev_alice_1",
+      boundDeviceId: "dev_alice_1",
+      planType: "30d",
+      status: "active",
+      expiresAt: Date.now() + 30 * 86400 * 1000,
+      customNote: "VIP grant",
+    })
+  );
+
+  // Owner updates activeSessionToken on login after admin direct edit
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      activeDeviceId: "dev_alice_1",
+      activeSessionToken: "tok_abc_123",
+    })
+  );
+
+  // Admin updates user doc with null expiresAt and durationDays
+  await assertSucceeds(
+    adminDb.collection("users").doc(ALICE_UID).update({
+      expiresAt: null,
+      durationDays: 15,
+    })
+  );
+
+  // Owner can still update session token
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      activeSessionToken: "tok_def_456",
+    })
+  );
+});
+

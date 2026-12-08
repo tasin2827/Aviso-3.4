@@ -306,18 +306,29 @@ object AvisoJsScripts {
           if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
           return total > 0 ? total : -1;
         }
+        function countTaskSubNodes(root) {
+          if (!root || !root.querySelectorAll) return 0;
+          var count = 0;
+          var nodes = root.querySelectorAll('span, div, p, small');
+          for (var i = 0; i < nodes.length; i++) {
+            var t = (nodes[i].innerText || nodes[i].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (t === 'просмотр видеоролика' || t === 'watch the video' || t === 'поставить лайк' || t === 'like it' || t === 'put like') {
+              if (isVis(nodes[i])) count++;
+            }
+          }
+          return count;
+        }
         function dedupeRows(list) {
           var out = [];
           for (var i = 0; i < list.length; i++) {
             var a = list[i];
             var dropA = false;
-            var aHasMulti = a.querySelectorAll && a.querySelectorAll('tr').length > 1;
-            if (aHasMulti) dropA = true;
+            if (countTaskSubNodes(a) > 1) dropA = true;
             for (var j = 0; j < list.length && !dropA; j++) {
               if (i === j) continue;
               var b = list[j];
               if (a.contains(b)) {
-                var aSingleTr = a.tagName === 'TR' && (!a.querySelectorAll || a.querySelectorAll('tr').length === 0);
+                var aSingleTr = a.tagName === 'TR' && countTaskSubNodes(a) <= 1;
                 var aHasTimer = parseTaskTimerSec(a.innerText || '') > 0;
                 var bHasTimer = parseTaskTimerSec(b.innerText || '') > 0;
                 if (aSingleTr || (aHasTimer && !bHasTimer)) {
@@ -327,7 +338,7 @@ object AvisoJsScripts {
                   break;
                 }
               } else if (b.contains(a)) {
-                var bSingleTr = b.tagName === 'TR' && (!b.querySelectorAll || b.querySelectorAll('tr').length === 0);
+                var bSingleTr = b.tagName === 'TR' && countTaskSubNodes(b) <= 1;
                 var bTimer = parseTaskTimerSec(b.innerText || '') > 0;
                 var aTimer = parseTaskTimerSec(a.innerText || '') > 0;
                 if (bSingleTr || (bTimer && !aTimer)) {
@@ -368,6 +379,7 @@ object AvisoJsScripts {
         }
         var watchSubCount = 0;
         var watchDiag = '';
+        var visibleWatchSubEls = [];
         var subScan = document.querySelectorAll('span, div, p, small');
         for (var ws = 0; ws < subScan.length; ws++) {
           var wse = subScan[ws];
@@ -375,6 +387,7 @@ object AvisoJsScripts {
           if (wsRaw === 'просмотр видеоролика' || wsRaw === 'watch the video') {
             if (isVis(wse)) {
               watchSubCount++;
+              visibleWatchSubEls.push(wse);
               if (!watchDiag && watchSubCount === 1) {
                 var pTr = wse.closest ? wse.closest('tr, [id^="ads_"], [id^="ads-"]') : null;
                 if (pTr) {
@@ -467,15 +480,11 @@ object AvisoJsScripts {
             continue;
           }
 
-          if (
-            rLower.indexOf('подписаться на канал') >= 0 ||
-            rLower.indexOf('subscribe to') >= 0 ||
-            rLower.indexOf('статические ссылки') >= 0 ||
-            rLower.indexOf('static links') >= 0 ||
-            hasVisibleNodeText(row, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'задача выполнена', 'task completed'])
-          ) continue;
+          if (hasVisibleNodeText(row, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'задача выполнена', 'task completed'])) {
+            continue;
+          }
 
-          // Inspect exact subtitle nodes inside row
+          // Inspect exact subtitle nodes inside row BEFORE text-phrase exclusions (so video titles containing 'Subscribe to...' aren't skipped)
           var hasWatchSubNode = false;
           var hasLikeSubNode = false;
           var taskSubCount = 0;
@@ -491,6 +500,12 @@ object AvisoJsScripts {
             }
           }
           if (row.tagName === 'DIV' && taskSubCount > 1) continue;
+          if (!hasWatchSubNode && (
+            rLower.indexOf('подписаться на канал') >= 0 ||
+            rLower.indexOf('subscribe to') >= 0 ||
+            rLower.indexOf('статические ссылки') >= 0 ||
+            rLower.indexOf('static links') >= 0
+          )) continue;
 
           var hasWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch video') >= 0;
           var hasStrongWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0;
@@ -503,6 +518,32 @@ object AvisoJsScripts {
           var hasLikePhrase = rLower.indexOf('поставить лайк') >= 0 || rLower.indexOf('like it') >= 0 || rLower.indexOf('put like') >= 0;
           if ((hasLikeSubNode || (!hasWatchPhrase && hasLikePhrase)) && rLower.indexOf('просмотр сайта') < 0) {
             rawLikeRows.push(row);
+          }
+        }
+
+        // Subtitle-ancestor fallback if Watch subtitles exist on screen but row filters dropped them
+        if (rawWatchRows.length === 0 && visibleWatchSubEls.length > 0) {
+          for (var vwIdx = 0; vwIdx < visibleWatchSubEls.length; vwIdx++) {
+            var subEl = visibleWatchSubEls[vwIdx];
+            var cur = subEl.parentElement;
+            var matchedRow = null;
+            for (var hop = 0; hop < 6 && cur && cur !== document.body; hop++) {
+              if (cur.tagName === 'TR' || (cur.id && (cur.id.indexOf('ads_') === 0 || cur.id.indexOf('ads-') === 0))) {
+                matchedRow = cur;
+                if (cur.querySelector('a, [onclick], span[class], span')) break;
+              }
+              if (!matchedRow && (cur.tagName === 'DIV' || cur.tagName === 'LI') && cur.querySelector('a, [onclick]')) {
+                matchedRow = cur;
+              }
+              cur = cur.parentElement;
+            }
+            if (matchedRow && !isExcludedRow(matchedRow) && countTaskSubNodes(matchedRow) <= 1 && rawWatchRows.indexOf(matchedRow) < 0) {
+              var mTxt = (matchedRow.innerText || '').toLowerCase();
+              if (/осталось\s*:|осталось\s+\d+/i.test(mTxt) || mTxt.indexOf('left:') >= 0 || mTxt.indexOf('подтвердить просмотр') >= 0 || mTxt.indexOf('confirm viewing') >= 0) {
+                continue;
+              }
+              rawWatchRows.push(matchedRow);
+            }
           }
         }
 
@@ -965,6 +1006,10 @@ object AvisoJsScripts {
         if (target.dataset) target.dataset.avisoConfirmClicked = '1';
         target.scrollIntoView({ behavior: 'instant', block: 'center' });
         if (typeof target.focus === 'function') target.focus();
+        try { target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true })); } catch (_) {}
+        try { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (_) {}
+        try { target.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true })); } catch (_) {}
+        try { target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); } catch (_) {}
         if (typeof target.click === 'function') {
           target.click();
         } else {
@@ -1411,17 +1456,29 @@ object AvisoJsScripts {
           if (secMatch && secMatch[1]) total += parseInt(secMatch[1], 10);
           return total > 0 ? total : -1;
         }
+        function countTaskSubNodes(root) {
+          if (!root || !root.querySelectorAll) return 0;
+          var count = 0;
+          var nodes = root.querySelectorAll('span, div, p, small');
+          for (var i = 0; i < nodes.length; i++) {
+            var t = (nodes[i].innerText || nodes[i].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (t === 'просмотр видеоролика' || t === 'watch the video' || t === 'поставить лайк' || t === 'like it' || t === 'put like') {
+              if (isVisEl(nodes[i])) count++;
+            }
+          }
+          return count;
+        }
         function dedupeRows(list) {
           var out = [];
           for (var i = 0; i < list.length; i++) {
             var a = list[i];
             var dropA = false;
-            if (a.querySelectorAll && a.querySelectorAll('tr').length > 1) dropA = true;
+            if (countTaskSubNodes(a) > 1) dropA = true;
             for (var j = 0; j < list.length && !dropA; j++) {
               if (i === j) continue;
               var b = list[j];
               if (a.contains(b)) {
-                var aSingleTr = a.tagName === 'TR' && (!a.querySelectorAll || a.querySelectorAll('tr').length === 0);
+                var aSingleTr = a.tagName === 'TR' && countTaskSubNodes(a) <= 1;
                 var aTimer = parseTaskTimerSec(a.innerText || '') > 0;
                 var bTimer = parseTaskTimerSec(b.innerText || '') > 0;
                 if (!(aSingleTr || (aTimer && !bTimer))) {
@@ -1429,7 +1486,7 @@ object AvisoJsScripts {
                   break;
                 }
               } else if (b.contains(a)) {
-                var bSingleTr = b.tagName === 'TR' && (!b.querySelectorAll || b.querySelectorAll('tr').length === 0);
+                var bSingleTr = b.tagName === 'TR' && countTaskSubNodes(b) <= 1;
                 var bHasTimer = parseTaskTimerSec(b.innerText || '') > 0;
                 var aHasTimer = parseTaskTimerSec(a.innerText || '') > 0;
                 if (bSingleTr || (bHasTimer && !aHasTimer)) {
@@ -1466,12 +1523,6 @@ object AvisoJsScripts {
             rLower.indexOf('continue watching') >= 0 ||
             hasVisibleNodeText(row, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'задача выполнена', 'task completed', 'приступить к выполнению', 'начать выполнение'])
           ) continue;
-          if (
-            rLower.indexOf('подписаться на канал') >= 0 ||
-            rLower.indexOf('subscribe to') >= 0 ||
-            rLower.indexOf('статические ссылки') >= 0 ||
-            rLower.indexOf('static links') >= 0
-          ) continue;
           var hasWatchSubNode = false;
           var hasLikeSubNode = false;
           var taskSubCount = 0;
@@ -1487,11 +1538,46 @@ object AvisoJsScripts {
             }
           }
           if (row.tagName === 'DIV' && taskSubCount > 1) continue;
+          if (!hasWatchSubNode && (
+            rLower.indexOf('подписаться на канал') >= 0 ||
+            rLower.indexOf('subscribe to') >= 0 ||
+            rLower.indexOf('статические ссылки') >= 0 ||
+            rLower.indexOf('static links') >= 0
+          )) continue;
           var hasWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch video') >= 0;
           var hasStrongWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0;
           var parsedRowSec = parseTaskTimerSec(rText);
           if (!(hasWatchSubNode || (hasStrongWatchPhrase && !hasLikeSubNode) || (hasWatchPhrase && !hasLikeSubNode && parsedRowSec > 0))) continue;
           rawWatchRows.push(row);
+        }
+
+        if (rawWatchRows.length === 0) {
+          var subNodesFallback = document.querySelectorAll('span, div, p, small');
+          for (var sf = 0; sf < subNodesFallback.length; sf++) {
+            var sfEl = subNodesFallback[sf];
+            var sfTxt = (sfEl.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if ((sfTxt === 'просмотр видеоролика' || sfTxt === 'watch the video') && isVisEl(sfEl)) {
+              var curF = sfEl.parentElement;
+              var matchedRowF = null;
+              for (var hop = 0; hop < 6 && curF && curF !== document.body; hop++) {
+                if (curF.tagName === 'TR' || (curF.id && (curF.id.indexOf('ads_') === 0 || curF.id.indexOf('ads-') === 0))) {
+                  matchedRowF = curF;
+                  if (curF.querySelector('a, [onclick], span[class], span')) break;
+                }
+                if (!matchedRowF && (curF.tagName === 'DIV' || curF.tagName === 'LI') && curF.querySelector('a, [onclick]')) {
+                  matchedRowF = curF;
+                }
+                curF = curF.parentElement;
+              }
+              if (matchedRowF && !isExcludedRow(matchedRowF) && countTaskSubNodes(matchedRowF) <= 1 && rawWatchRows.indexOf(matchedRowF) < 0) {
+                var mfTxt = (matchedRowF.innerText || '').toLowerCase();
+                if (/осталось\s*:|осталось\s+\d+/i.test(mfTxt) || mfTxt.indexOf('left:') >= 0 || mfTxt.indexOf('подтвердить просмотр') >= 0 || mfTxt.indexOf('confirm viewing') >= 0) {
+                  continue;
+                }
+                rawWatchRows.push(matchedRowF);
+              }
+            }
+          }
         }
 
         var watchRows = dedupeRows(rawWatchRows);
@@ -1602,9 +1688,7 @@ object AvisoJsScripts {
           'start viewing',
           'приступить к просмотру',
           'перейти к просмотру',
-          'перейти к сайту',
-          'посмотреть видео',
-          'watch the video'
+          'перейти к сайту'
         ];
         function findAndClickInRoot(root) {
           if (!root) return '';
@@ -1613,6 +1697,7 @@ object AvisoJsScripts {
             var needle = needles[n];
             for (var i = 0; i < all.length; i++) {
               var el = all[i];
+              if (el.dataset && (el.dataset.avisoTaskTs || el.dataset.avisoLikeTaskClicked)) continue;
               var rawEl = (el.textContent || '');
               if (!rawEl || rawEl.length > 80 || rawEl.toLowerCase().indexOf(needle) < 0) continue;
               var st = window.getComputedStyle(el);
@@ -2034,7 +2119,7 @@ object AvisoJsScripts {
         }
         var vidInfo = inspectVideo(document, 0);
         var hasIframe = !!document.querySelector('iframe');
-        var isBlank = (!href || href === 'about:blank' || (bodyTxt.length === 0 && !vidInfo.hasVideo && !hasIframe));
+        var isBlank = (!href || href === 'about:blank' || (document.readyState === 'complete' && bodyTxt.length === 0 && !vidInfo.hasVideo && !hasIframe));
         var interstitialSec = extractTimer(document, 0);
         return JSON.stringify({
           url: window.location.href || '',
