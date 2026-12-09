@@ -18,7 +18,8 @@
         </div>
         <div class="top-actions">
           <span id="planBadge" class="badge badge-muted">Offline</span>
-          <button id="logoutBtn" class="icon-btn hidden" title="Logout">⏻</button>
+          <button id="openFullTabBtn" type="button" class="icon-btn" title="Open in Full Tab (Safe for Screenshot Upload)">⛶ Full Tab</button>
+          <button id="logoutBtn" type="button" class="icon-btn hidden" title="Logout">⏻</button>
         </div>
       </header>
 
@@ -30,24 +31,110 @@
         <div>
           <strong>CAPTCHA DETECTED!</strong> Solve captcha in active tab.
         </div>
-        <button id="resumeCaptchaBtn" class="mini-btn">Resume</button>
+        <button id="resumeCaptchaBtn" type="button" class="mini-btn">Resume</button>
       </div>
 
-      <!-- Auth Screen -->
-      <section id="authSection" class="card">
-        <h2 class="section-title">Sign In to Extension</h2>
-        <p class="muted-note">
-          Use your Aviso Pro Portal Email &amp; Password (single-device locked).
-        </p>
+      <!-- Auth Screen: Login | Sign Up | Forgot Password -->
+      <section id="authSection" class="card stack">
+        <div class="seg-tabs" role="tablist">
+          <button id="tabLoginBtn" type="button" class="seg-tab active">Login</button>
+          <button id="tabSignupBtn" type="button" class="seg-tab">Sign Up</button>
+        </div>
+
+        <div id="authHeaderText">
+          <h2 class="section-title" id="authHeading">Sign In to Extension</h2>
+          <p class="muted-note" id="authSubtitle">
+            Use your Aviso Pro Portal Email &amp; Password (1 device locked).
+          </p>
+        </div>
+
+        <!-- Login Form -->
         <form id="loginForm" class="stack">
-          <input id="loginEmail" type="email" placeholder="Email address" required />
-          <input id="loginPassword" type="password" placeholder="Password" required />
+          <input id="loginEmail" type="email" placeholder="Email address" required autocomplete="email" />
+          <div class="input-eye-wrap">
+            <input id="loginPassword" type="password" placeholder="Password" required autocomplete="current-password" />
+            <button id="toggleLoginPassBtn" type="button" class="eye-btn" title="Show/Hide Password" aria-label="Toggle password visibility">👁</button>
+          </div>
+          <div class="row-between">
+            <span class="muted-note">Device lock verified on sign-in</span>
+            <button id="forgotPassBtn" type="button" class="link-btn">Forgot Password?</button>
+          </div>
           <div id="authError" class="alert alert-danger hidden"></div>
-          <button id="loginSubmitBtn" type="submit" class="btn-cyber">Sign In &amp; Verify Plan</button>
+          <div id="authSuccess" class="alert alert-ok hidden"></div>
+          <button id="loginSubmitBtn" type="submit" class="btn-cyber">Login</button>
+        </form>
+
+        <!-- Sign Up Form -->
+        <form id="signupForm" class="stack hidden">
+          <input id="signupEmail" type="email" placeholder="Email address" required autocomplete="email" />
+          <div class="input-eye-wrap">
+            <input id="signupPassword" type="password" minlength="6" placeholder="Password (min 6 characters)" required autocomplete="new-password" />
+            <button id="toggleSignupPassBtn" type="button" class="eye-btn" title="Show/Hide Password" aria-label="Toggle password visibility">👁</button>
+          </div>
+          <div class="input-eye-wrap">
+            <input id="signupConfirmPassword" type="password" minlength="6" placeholder="Confirm Password" required autocomplete="new-password" />
+            <button id="toggleSignupConfirmPassBtn" type="button" class="eye-btn" title="Show/Hide Confirm Password" aria-label="Toggle confirm password visibility">👁</button>
+          </div>
+          <div id="signupError" class="alert alert-danger hidden"></div>
+          <button id="signupSubmitBtn" type="submit" class="btn-cyber">Create Account</button>
         </form>
       </section>
 
-      <!-- Main Automation Dashboard -->
+      <!-- Subscription, Trial & Dynamic Packages View (Signed In, No Active Plan) -->
+      <section id="subscriptionSection" class="stack hidden">
+        <div class="card row-between compact">
+          <div class="min-w-0">
+            <div id="subUserEmailText" class="email-label truncate">—</div>
+            <div class="muted-note">No active subscription or trial</div>
+          </div>
+          <div class="row-gap-sm">
+            <button id="subRefreshBtn" type="button" class="mini-btn" title="Re-check server approval">↻ Sync</button>
+          </div>
+        </div>
+
+        <div id="subToast" class="alert hidden"></div>
+
+        <!-- Payment Pending / Rejected Status Card -->
+        <div id="paymentStatusCard" class="card stack hidden">
+          <div class="row-between">
+            <span id="paymentStatusTitle" class="section-title">Payment Pending Admin Approval</span>
+            <span id="paymentStatusPill" class="status-pill status-paused">PENDING</span>
+          </div>
+          <div id="paymentStatusDetails" class="muted-note"></div>
+          <div class="row-between">
+            <span class="muted-note">Auto-checking every 15s</span>
+            <button id="checkApprovalNowBtn" type="button" class="mini-btn">↻ Check Now</button>
+          </div>
+        </div>
+
+        <!-- 4-Hour Free Trial Card -->
+        <div id="trialCard" class="card trial-card stack">
+          <div class="row-between">
+            <div>
+              <div class="section-title">4-Hour Free Trial</div>
+              <div class="muted-note">Join Telegram &amp; wait 5s to auto-unlock full features.</div>
+            </div>
+            <span id="trialDeviceBadge" class="badge badge-muted">1 Device = 1 Trial</span>
+          </div>
+          <div id="trialStatusNote" class="alert alert-warn hidden"></div>
+          <button id="claimTrialBtn" type="button" class="btn-cyber">⚡ Get 4-Hour Free Trial</button>
+        </div>
+
+        <!-- Dynamic Packages List -->
+        <div class="row-between compact-header">
+          <div>
+            <div class="field-label">Subscription Packages</div>
+            <div id="packagesSyncHint" class="muted-note">Live BDT &amp; USD/Cents pricing</div>
+          </div>
+          <button id="refreshPackagesBtn" type="button" class="mini-btn">↻ Plans</button>
+        </div>
+
+        <div id="packagesContainer" class="stack">
+          <div class="card muted-note">Loading packages...</div>
+        </div>
+      </section>
+
+      <!-- Main Automation Dashboard (Signed In + Active Plan/Trial) -->
       <section id="mainSection" class="stack hidden">
         <!-- Plan Bar -->
         <div class="card row-between compact">
@@ -55,7 +142,7 @@
             <div id="userEmailText" class="email-label">—</div>
             <div id="expiryText" class="muted-note">Checking license...</div>
           </div>
-          <button id="refreshLicenseBtn" class="mini-btn" title="Re-verify server time">↻ Sync</button>
+          <button id="refreshLicenseBtn" type="button" class="mini-btn" title="Re-verify server time">↻ Sync</button>
         </div>
 
         <!-- Live Countdown Card -->
@@ -166,6 +253,52 @@
           <div id="logsBox" class="logs-box"></div>
         </div>
       </section>
+    </div>
+
+    <!-- Buy Now Payment Modal -->
+    <div id="buyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="card modal-card stack">
+        <div class="row-between">
+          <div>
+            <h3 id="buyModalTitle" class="section-title">Purchase Package</h3>
+            <div id="buyModalPrice" class="muted-note">—</div>
+          </div>
+          <button id="closeBuyModalBtn" type="button" class="icon-btn" aria-label="Close modal">✕</button>
+        </div>
+
+        <div class="method-tabs">
+          <button id="methodNagadBtn" type="button" class="method-tab active">Nagad</button>
+          <button id="methodBkashBtn" type="button" class="method-tab">bKash</button>
+          <button id="methodBinanceBtn" type="button" class="method-tab">Binance Pay</button>
+        </div>
+
+        <div class="receiver-box">
+          <div id="receiverLabel" class="receiver-label">Send Money to Nagad Personal</div>
+          <div class="row-between">
+            <code id="receiverNumberText" class="receiver-code">01905424467</code>
+            <button id="copyReceiverBtn" type="button" class="mini-btn">Copy</button>
+          </div>
+        </div>
+
+        <form id="paymentForm" class="stack">
+          <div id="mobileMoneyFields" class="stack">
+            <input id="senderNumberInput" type="tel" placeholder="Your Sender Number (01XXXXXXXXX)" />
+            <input id="trxIdInput" type="text" placeholder="Unique Transaction ID (TrxID)" />
+          </div>
+
+          <div id="binanceFields" class="stack hidden">
+            <input id="senderBinanceIdInput" type="text" placeholder="Your Binance Pay ID / Order ID" />
+            <label class="upload-box" for="binanceFileInput">
+              <span id="uploadLabelText" class="muted-note">Tap to choose Binance payment screenshot</span>
+              <img id="screenshotPreviewImg" class="screenshot-preview hidden" alt="Payment screenshot preview" />
+              <input id="binanceFileInput" type="file" accept="image/*" class="hidden" />
+            </label>
+          </div>
+
+          <div id="buyModalError" class="alert alert-danger hidden"></div>
+          <button id="submitPaymentBtn" type="submit" class="btn-cyber">Submit Payment Request</button>
+        </form>
+      </div>
     </div>
 
     <script src="config.js"></script>

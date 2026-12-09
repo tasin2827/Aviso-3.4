@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Aviso Pro Automation",
-  "version": "1.0.0",
-  "description": "Aviso Pro YouTube & Surfing automation extension with playback-gated timer, NordVPN/Proxy support, and Captcha Alarm.",
+  "version": "1.1.0",
+  "description": "Aviso Pro YouTube & Surfing automation extension with Firebase Auth, 4H Trial, Dynamic Packages/Payments, NordVPN/Proxy, and Captcha Alarm.",
   "permissions": [
     "tabs",
     "scripting",

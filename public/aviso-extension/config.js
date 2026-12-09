@@ -12,6 +12,12 @@
     AUTH_SIGN_IN_URL:
       'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' +
       encodeURIComponent(FIREBASE_API_KEY),
+    AUTH_SIGN_UP_URL:
+      'https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=' +
+      encodeURIComponent(FIREBASE_API_KEY),
+    AUTH_SEND_OOB_URL:
+      'https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=' +
+      encodeURIComponent(FIREBASE_API_KEY),
     AUTH_TOKEN_REFRESH_URL:
       'https://securetoken.googleapis.com/v1/token?key=' +
       encodeURIComponent(FIREBASE_API_KEY),
@@ -34,6 +40,12 @@
     NORDVPN_RECOMMEND_URL:
       'https://api.nordvpn.com/v1/servers/recommendations?filters[servers_technologies][identifier]=proxy_ssl&limit=1',
     TRIAL_HOURS: 4,
+    PORTAL_DEFAULTS: {
+      nagadNumber: '01905424467',
+      bkashNumber: '01586121973',
+      binancePayId: '919132377',
+      usdRate: 125,
+    },
     isConfigured: function () {
       return (
         Boolean(this.FIREBASE_API_KEY) &&
