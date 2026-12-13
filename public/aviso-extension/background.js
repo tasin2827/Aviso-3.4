@@ -1,4 +1,4 @@
-// Pure Vanilla JS MV3 Background Service Worker for Aviso Pro Automation
+// Pure Vanilla JS Background Service Worker for Aviso Pro Automation
 importScripts('config.js');
 
 const CFG = self.AVISO_EXT_CONFIG;
@@ -7,11 +7,13 @@ const STORAGE_KEYS = {
   AUTH: 'aviso_auth',
   SETTINGS: 'aviso_settings',
   RUNTIME: 'aviso_runtime',
+  ENGINE_STATE: 'engineState',
   LOGS: 'aviso_logs',
   RUNNING_FLAG: 'aviso_running',
   EXT_DEVICE_ID: 'aviso_ext_device_id',
   AWAITING_TRIAL: 'aviso_awaiting_telegram_trial',
   PACKAGES: 'aviso_packages_cache',
+  LIVE_COUNTDOWN: 'aviso_live_countdown',
 };
 
 const HOUR_MS_MAP = {
@@ -59,6 +61,8 @@ let runtimeState = {
   captchaPaused: false,
   captchaReason: '',
   captchaTabId: null,
+  currentMode: 'youtube',
+  lastHeartbeatMs: 0,
   sessionStartedAt: null,
   sessionStopAt: null,
   planType: 'none',
@@ -72,7 +76,6 @@ let runtimeState = {
   latestPaymentRequest: null,
   ytCount: 0,
   surfCount: 0,
-  likeStreak: 0,
   balance: '0.00 ₽',
   ytMainTabId: null,
   ytViewerTabId: null,
@@ -90,10 +93,10 @@ let runtimeState = {
 
 let activeProxyAuth = { username: '', password: '' };
 let stateLoaded = false;
-let ytLoopActive = false;
-let surfLoopActive = false;
+let automationLoopActive = false;
 let trialClaimInFlight = false;
 let pendingPollTimer = null;
+let keepAliveIntervalId = null;
 
 function sleep(ms) {
   return new Promise(function (resolve) {
@@ -128,10 +131,28 @@ async function addLog(message, level) {
   broadcastStatus();
 }
 
+function buildEngineStateSnapshot() {
+  return {
+    isRunning: Boolean(runtimeState.running),
+    lastHeartbeatMs: Number(runtimeState.lastHeartbeatMs || Date.now()),
+    hourEndTimeMs: runtimeState.sessionStopAt || null,
+    currentMode: runtimeState.currentMode || 'youtube',
+    ytMainTabId: runtimeState.ytMainTabId || null,
+    ytViewerTabId: runtimeState.ytViewerTabId || null,
+    surfMainTabId: runtimeState.surfMainTabId || null,
+    surfViewerTabId: runtimeState.surfViewerTabId || null,
+    playedSeconds: Number(runtimeState.ytWatchedSec || 0),
+    targetSeconds: Number(runtimeState.ytTargetSec || 0),
+    isPausedForCaptcha: Boolean(runtimeState.captchaPaused),
+    updatedAt: Date.now(),
+  };
+}
+
 async function persistRuntime() {
   try {
     await chrome.storage.local.set({
       [STORAGE_KEYS.RUNTIME]: runtimeState,
+      [STORAGE_KEYS.ENGINE_STATE]: buildEngineStateSnapshot(),
       [STORAGE_KEYS.RUNNING_FLAG]: Boolean(runtimeState.running),
     });
   } catch (_e) {}
@@ -160,6 +181,7 @@ async function ensureStateLoaded() {
     STORAGE_KEYS.AUTH,
     STORAGE_KEYS.SETTINGS,
     STORAGE_KEYS.RUNTIME,
+    STORAGE_KEYS.ENGINE_STATE,
     STORAGE_KEYS.AWAITING_TRIAL,
   ]);
   if (res[STORAGE_KEYS.AUTH]) {
@@ -170,6 +192,20 @@ async function ensureStateLoaded() {
   }
   if (res[STORAGE_KEYS.RUNTIME]) {
     runtimeState = Object.assign({}, runtimeState, res[STORAGE_KEYS.RUNTIME]);
+  }
+  if (res[STORAGE_KEYS.ENGINE_STATE]) {
+    const es = res[STORAGE_KEYS.ENGINE_STATE];
+    runtimeState.running = Boolean(es.isRunning);
+    if (typeof es.lastHeartbeatMs === 'number') runtimeState.lastHeartbeatMs = es.lastHeartbeatMs;
+    runtimeState.sessionStopAt = es.hourEndTimeMs || null;
+    if (es.currentMode) runtimeState.currentMode = es.currentMode;
+    if (es.ytMainTabId) runtimeState.ytMainTabId = es.ytMainTabId;
+    if (es.ytViewerTabId) runtimeState.ytViewerTabId = es.ytViewerTabId;
+    if (es.surfMainTabId) runtimeState.surfMainTabId = es.surfMainTabId;
+    if (es.surfViewerTabId) runtimeState.surfViewerTabId = es.surfViewerTabId;
+    if (typeof es.playedSeconds === 'number') runtimeState.ytWatchedSec = es.playedSeconds;
+    if (typeof es.targetSeconds === 'number') runtimeState.ytTargetSec = es.targetSeconds;
+    runtimeState.captchaPaused = Boolean(es.isPausedForCaptcha);
   }
   if (res[STORAGE_KEYS.AWAITING_TRIAL]) {
     runtimeState.awaitingTrial = true;
@@ -216,33 +252,44 @@ function firestoreDocPath(relativePath) {
 
 // ---------------- Firestore REST Helpers ----------------
 
-function decodeFirestoreValue(val) {
-  if (!val || typeof val !== 'object') return null;
-  if ('stringValue' in val) return val.stringValue;
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('booleanValue' in val) return Boolean(val.booleanValue);
-  if ('timestampValue' in val) {
-    const ms = Date.parse(val.timestampValue);
+function parseFirestoreValue(field) {
+  if (field === null || field === undefined) return null;
+  if (typeof field !== 'object') return field;
+  if ('timestampValue' in field) {
+    const ms = Date.parse(field.timestampValue);
     return Number.isFinite(ms) ? ms : null;
   }
-  if ('nullValue' in val) return null;
-  if ('arrayValue' in val) {
-    return Array.isArray(val.arrayValue.values)
-      ? val.arrayValue.values.map(decodeFirestoreValue)
+  if ('integerValue' in field) {
+    const n = Number(field.integerValue);
+    return Number.isFinite(n) ? n : null;
+  }
+  if ('doubleValue' in field) {
+    const d = Number(field.doubleValue);
+    return Number.isFinite(d) ? d : null;
+  }
+  if ('stringValue' in field) return String(field.stringValue);
+  if ('booleanValue' in field) return Boolean(field.booleanValue);
+  if ('nullValue' in field) return null;
+  if ('arrayValue' in field) {
+    return Array.isArray(field.arrayValue && field.arrayValue.values)
+      ? field.arrayValue.values.map(parseFirestoreValue)
       : [];
   }
-  if ('mapValue' in val) {
-    return decodeFirestoreFields(val.mapValue.fields || {});
+  if ('mapValue' in field) {
+    return decodeFirestoreFields((field.mapValue && field.mapValue.fields) || {});
   }
   return null;
+}
+
+function decodeFirestoreValue(val) {
+  return parseFirestoreValue(val);
 }
 
 function decodeFirestoreFields(fields) {
   const out = {};
   if (!fields) return out;
   Object.keys(fields).forEach(function (k) {
-    out[k] = decodeFirestoreValue(fields[k]);
+    out[k] = parseFirestoreValue(fields[k]);
   });
   return out;
 }
@@ -491,6 +538,7 @@ async function queryUserPaymentRequests(uid, email) {
     queries.push({ field: 'userEmail', value: email });
   }
 
+  let succeededCount = 0;
   for (let q = 0; q < queries.length; q += 1) {
     const item = queries[q];
     try {
@@ -511,6 +559,7 @@ async function queryUserPaymentRequests(uid, email) {
         }),
       });
       if (!resp.ok) continue;
+      succeededCount += 1;
       const rows = await resp.json();
       if (Array.isArray(rows)) {
         rows.forEach(function (row) {
@@ -525,9 +574,13 @@ async function queryUserPaymentRequests(uid, email) {
     } catch (_e) {}
   }
 
-  return Object.values(byId).sort(function (a, b) {
+  const items = Object.values(byId).sort(function (a, b) {
     return (parseEpochMs(b.createdAt) || 0) - (parseEpochMs(a.createdAt) || 0);
   });
+  return {
+    items: items,
+    hadNetworkError: succeededCount === 0,
+  };
 }
 
 function schedulePendingApprovalPoll() {
@@ -563,10 +616,16 @@ async function verifyLicenseWithServer(silent) {
   }
 
   try {
-    let idToken = await ensureFreshIdToken();
+    let idToken = authState.refreshToken
+      ? await refreshIdToken(true)
+      : await ensureFreshIdToken();
     if (!idToken) throw new Error('Not signed in.');
 
     const serverNow = await fetchTrueServerTimeMs(idToken, authState.uid);
+    const validServerNow = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0;
+    if (!validServerNow) {
+      throw new Error('Invalid server time received.');
+    }
     runtimeState.serverNowMs = serverNow;
     idToken = authState.idToken || idToken;
 
@@ -575,7 +634,8 @@ async function verifyLicenseWithServer(silent) {
       throw new Error('Could not read user license (' + userResp.status + ')');
     }
     const userJson = await userResp.json();
-    const userData = decodeFirestoreFields(userJson.fields || {});
+    const userFields = userJson.fields || {};
+    const userData = decodeFirestoreFields(userFields);
 
     const deviceId = await getOrCreateExtDeviceId();
     if (userData.boundDeviceId && userData.boundDeviceId !== deviceId) {
@@ -589,7 +649,6 @@ async function verifyLicenseWithServer(silent) {
       return false;
     }
 
-    // Check trial status on device and user
     runtimeState.hasUsedTrial = Boolean(userData.hasUsedTrial === true);
     try {
       const trialResp = await authedFetch(CFG.FIRESTORE_BASE_URL + '/trial_devices/' + deviceId);
@@ -597,12 +656,16 @@ async function verifyLicenseWithServer(silent) {
     } catch (_e) {}
 
     let planType = String(findField(userData, ['planType', 'plan_type', 'plan']) || 'none');
-    let expiresAtMs = parseEpochMs(findField(userData, ['expiresAt', 'expires_at', 'expiryDate']));
+    const rawExpiresField =
+      userFields.expiresAt || userFields.expires_at || userFields.expiryDate || null;
+    let expiresAtMs = rawExpiresField
+      ? parseEpochMs(parseFirestoreValue(rawExpiresField))
+      : parseEpochMs(findField(userData, ['expiresAt', 'expires_at', 'expiryDate']));
 
-    // Check payment_requests (uid, userId, userEmail) for pending/approved/rejected
     const cachedPkgRes = await chrome.storage.local.get([STORAGE_KEYS.PACKAGES]);
     const cachedPkgs = (cachedPkgRes[STORAGE_KEYS.PACKAGES] && cachedPkgRes[STORAGE_KEYS.PACKAGES].items) || [];
-    const requests = await queryUserPaymentRequests(authState.uid, authState.email || '');
+    const reqQueryRes = await queryUserPaymentRequests(authState.uid, authState.email || '');
+    const requests = reqQueryRes.items;
 
     let bestApproved = null;
     let bestApprovedExp = 0;
@@ -620,7 +683,6 @@ async function verifyLicenseWithServer(silent) {
       const rawPkg = String(findField(bestApproved, ['packageType', 'package_type', 'planType']) || 'active').trim();
       planType = /^[a-zA-Z0-9_-]{1,64}$/.test(rawPkg) && rawPkg !== 'none' ? rawPkg : 'active';
 
-      // Self-healing sync back to users/{uid} when approved payment isn't synced yet
       if (userData.lastApprovedRequestId !== bestApproved.id) {
         try {
           const patchUrl =
@@ -663,16 +725,36 @@ async function verifyLicenseWithServer(silent) {
         }
       : null;
 
-    const active = Boolean(planType !== 'none' && expiresAtMs && expiresAtMs > serverNow);
+    const validExpiresAt = typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs) && expiresAtMs > 0;
+    const active = Boolean(planType !== 'none' && validServerNow && validExpiresAt && expiresAtMs > serverNow);
     const wasActive = Boolean(runtimeState.isPlanActive);
-    runtimeState.planType = planType;
-    runtimeState.planExpiresAtMs = expiresAtMs;
-    runtimeState.isPlanActive = active;
 
-    if (!active && runtimeState.running) {
-      await stopAutomation('Subscription / 4H Trial expired (server time verified).');
-    } else if (wasActive && !active) {
-      await addLog('Your 4H Trial or Subscription has expired. Please renew to continue.', 'warn');
+    // Never stop automation on transient payment-query failure while user was active
+    if (!active && reqQueryRes.hadNetworkError && wasActive) {
+      throw new Error('Transient network error querying subscription state; keeping active state.');
+    }
+
+    if (runtimeState.running) {
+      // STRICT RULE: ONLY stop running engine when BOTH timestamps are valid and trueServerNowMs >= expiresAtMs
+      if (validServerNow && validExpiresAt && serverNow >= expiresAtMs) {
+        runtimeState.planType = planType;
+        runtimeState.planExpiresAtMs = expiresAtMs;
+        runtimeState.isPlanActive = false;
+        await stopAutomation('Subscription / 4H Trial expired (server time verified).');
+      } else if (validExpiresAt && expiresAtMs > serverNow) {
+        runtimeState.planType = planType;
+        runtimeState.planExpiresAtMs = expiresAtMs;
+        runtimeState.isPlanActive = active;
+      } else {
+        await addLog('License timestamp check inconclusive while running; preserving automation.', 'warn');
+      }
+    } else {
+      runtimeState.planType = planType;
+      runtimeState.planExpiresAtMs = expiresAtMs;
+      runtimeState.isPlanActive = active;
+      if (wasActive && !active) {
+        await addLog('Your 4H Trial or Subscription has expired. Please renew to continue.', 'warn');
+      }
     }
 
     await persistRuntime();
@@ -687,10 +769,10 @@ async function verifyLicenseWithServer(silent) {
         active ? 'ok' : 'warn'
       );
     }
-    return active;
+    return runtimeState.isPlanActive;
   } catch (err) {
     if (!silent) {
-      await addLog('License check error: ' + (err && err.message ? err.message : String(err)), 'error');
+      await addLog('License check warning (automation preserved): ' + (err && err.message ? err.message : String(err)), 'warn');
     }
     return runtimeState.isPlanActive;
   }
@@ -718,7 +800,6 @@ async function loginWithEmail(email, password) {
   const idToken = data.idToken;
   const uid = data.localId;
 
-  // Enforce Single-Device Lock on users/{uid}
   const userUrl = CFG.FIRESTORE_BASE_URL + '/users/' + uid;
   const userResp = await fetch(userUrl, {
     headers: { Authorization: 'Bearer ' + idToken },
@@ -880,8 +961,6 @@ async function sendPasswordReset(email) {
   return true;
 }
 
-// ---------------- 4-Hour Free Trial Flow ----------------
-
 async function startTelegramTrialFlow() {
   await ensureStateLoaded();
   if (!authState || !authState.uid) {
@@ -938,7 +1017,6 @@ async function checkAndClaimTelegramTrial() {
     const idToken = await ensureFreshIdToken();
     const serverNow = await fetchTrueServerTimeMs(idToken, authState.uid);
 
-    // Verify trial_devices/{extDeviceId} does NOT exist
     const trialDocResp = await authedFetch(CFG.FIRESTORE_BASE_URL + '/trial_devices/' + extDeviceId);
     if (trialDocResp.status === 200) {
       await chrome.storage.local.remove(STORAGE_KEYS.AWAITING_TRIAL);
@@ -950,7 +1028,6 @@ async function checkAndClaimTelegramTrial() {
       throw new Error('This device has already claimed its one-time 4-Hour Free Trial.');
     }
 
-    // Verify user has not used trial yet
     const userResp = await authedFetch(CFG.FIRESTORE_BASE_URL + '/users/' + authState.uid);
     if (!userResp.ok) throw new Error('Could not verify user profile for trial.');
     const userJson = await userResp.json();
@@ -1020,8 +1097,6 @@ async function checkAndClaimTelegramTrial() {
     trialClaimInFlight = false;
   }
 }
-
-// ---------------- Dynamic Packages, Payments & Activation Codes ----------------
 
 function buildDefaultPackagesList(usdRate) {
   const rate = usdRate || (CFG.PORTAL_DEFAULTS && CFG.PORTAL_DEFAULTS.usdRate) || 125;
@@ -1269,7 +1344,6 @@ async function redeemActivationCode(rawCode, cardPackage) {
   const idToken = await ensureFreshIdToken();
   const serverNow = await fetchTrueServerTimeMs(idToken, authState.uid);
 
-  // Single-doc GET only (firestore.rules forbids collection list on activation_codes)
   const codeResp = await authedFetch(CFG.FIRESTORE_BASE_URL + '/activation_codes/' + encodeURIComponent(cleanCode));
   if (codeResp.status === 404) {
     throw new Error('Invalid activation code.');
@@ -1670,65 +1744,168 @@ async function applyProxyConfiguration(nextSettings) {
   return { ok: true };
 }
 
+async function activateSilentKeepAliveAudio() {
+  // Always enable native tab-level non-muted micro-audio + MediaSession on main tabs (works natively on Kiwi/Mises Android + Desktop)
+  const fallbackTabs = [runtimeState.ytMainTabId, runtimeState.surfMainTabId];
+  for (let i = 0; i < fallbackTabs.length; i += 1) {
+    if (fallbackTabs[i]) {
+      sendTabMessageSafe(fallbackTabs[i], { type: 'START_TAB_KEEPALIVE' });
+    }
+  }
+  const offOk = await ensureOffscreenDocument();
+  if (offOk) {
+    try {
+      await chrome.runtime.sendMessage({ type: 'OFFSCREEN_START_KEEPALIVE' });
+      return true;
+    } catch (_e) {}
+  }
+  return false;
+}
+
+async function deactivateSilentKeepAliveAudio() {
+  try {
+    await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_KEEPALIVE' });
+  } catch (_e) {}
+  const fallbackTabs = [runtimeState.ytMainTabId, runtimeState.surfMainTabId];
+  for (let i = 0; i < fallbackTabs.length; i += 1) {
+    if (fallbackTabs[i]) {
+      sendTabMessageSafe(fallbackTabs[i], { type: 'STOP_TAB_KEEPALIVE' });
+    }
+  }
+}
+
+function startKeepAliveLoop() {
+  activateSilentKeepAliveAudio().catch(function () {});
+  if (keepAliveIntervalId) return;
+  keepAliveIntervalId = setInterval(function () {
+    if (!runtimeState.running) {
+      stopKeepAliveLoop();
+      return;
+    }
+    activateSilentKeepAliveAudio().catch(function () {});
+    runtimeState.lastHeartbeatMs = Date.now();
+    persistRuntime();
+  }, 15000);
+}
+
+function stopKeepAliveLoop() {
+  if (keepAliveIntervalId) {
+    clearInterval(keepAliveIntervalId);
+    keepAliveIntervalId = null;
+  }
+  deactivateSilentKeepAliveAudio().catch(function () {});
+}
+
 // ---------------- Tab & Visibility Shield Helpers ----------------
 
+async function pinTabAlive(tabId) {
+  if (!tabId) return;
+  try {
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
+  } catch (_e) {}
+}
+
+// ONLY inject visibility spoof on youtube.com (ytViewerTabId) — NEVER on aviso.bz!
 async function injectVisibilityShield(tabId) {
   if (!tabId || !chrome.scripting) return;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const u = (tab && (tab.url || tab.pendingUrl)) || '';
+    if (u.indexOf('aviso.bz') !== -1) {
+      return;
+    }
+  } catch (_e) {}
+  const shieldFn = function () {
+    if (window.__avisoVisibilityShieldApplied) return;
+    window.__avisoVisibilityShieldApplied = true;
+    try {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: function () { return false; } });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: function () { return 'visible'; } });
+      Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function () { return false; } });
+      document.hasFocus = function () { return true; };
+    } catch (_e) {}
+    ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'blur', 'freeze'].forEach(function (evtName) {
+      document.addEventListener(
+        evtName,
+        function (ev) {
+          ev.stopImmediatePropagation();
+        },
+        true
+      );
+      window.addEventListener(
+        evtName,
+        function (ev) {
+          ev.stopImmediatePropagation();
+        },
+        true
+      );
+    });
+    try {
+      const vids = document.querySelectorAll('video');
+      for (let i = 0; i < vids.length; i += 1) {
+        vids[i].muted = true;
+      }
+    } catch (_e2) {}
+  };
   try {
     await chrome.scripting.executeScript({
       target: { tabId: tabId, allFrames: false },
       world: 'MAIN',
-      func: function () {
-        if (window.__avisoVisibilityShieldApplied) return;
-        window.__avisoVisibilityShieldApplied = true;
-        try {
-          Object.defineProperty(document, 'hidden', { configurable: true, get: function () { return false; } });
-          Object.defineProperty(document, 'visibilityState', { configurable: true, get: function () { return 'visible'; } });
-          Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function () { return false; } });
-          document.hasFocus = function () { return true; };
-        } catch (_e) {}
-        ['visibilitychange', 'webkitvisibilitychange', 'pagehide'].forEach(function (evtName) {
-          document.addEventListener(
-            evtName,
-            function (ev) {
-              ev.stopImmediatePropagation();
-            },
-            true
-          );
-        });
-      },
+      func: shieldFn,
     });
   } catch (_e) {}
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabId, allFrames: false },
+      world: 'ISOLATED',
+      func: shieldFn,
+    });
+  } catch (_e2) {}
 }
 
 async function getOrOpenMainTab(existingTabId, targetUrl) {
+  const isSurfTarget = targetUrl.indexOf('tasks-surf') !== -1;
+  const pathPart = isSurfTarget ? 'tasks-surf' : 'tasks-youtube';
+
+  function needsRedirect(url) {
+    if (!url || url.indexOf('aviso.bz/' + pathPart) === -1) return true;
+    if (!isSurfTarget && /tab=(?:lik|sub|exp)/i.test(url)) return true;
+    return false;
+  }
+
   if (existingTabId) {
     try {
       const tab = await chrome.tabs.get(existingTabId);
       if (tab && tab.id) {
-        if (!tab.url || tab.url.indexOf('aviso.bz') === -1) {
+        await pinTabAlive(tab.id);
+        if (needsRedirect(tab.url || '')) {
           await chrome.tabs.update(tab.id, { url: targetUrl });
           await waitForTabComplete(tab.id, 12000);
         }
-        await injectVisibilityShield(tab.id);
+        await ensureAvisoContentScript(tab.id);
         return tab.id;
       }
     } catch (_e) {}
   }
 
   const allTabs = await chrome.tabs.query({});
-  const pathPart = targetUrl.indexOf('tasks-surf') !== -1 ? 'tasks-surf' : 'tasks-youtube';
   const match = allTabs.find(function (t) {
     return t.url && t.url.indexOf('aviso.bz/' + pathPart) !== -1;
   });
   if (match && match.id) {
-    await injectVisibilityShield(match.id);
+    await pinTabAlive(match.id);
+    if (needsRedirect(match.url || '')) {
+      await chrome.tabs.update(match.id, { url: targetUrl });
+      await waitForTabComplete(match.id, 12000);
+    }
+    await ensureAvisoContentScript(match.id);
     return match.id;
   }
 
   const created = await chrome.tabs.create({ url: targetUrl, active: false });
+  await pinTabAlive(created.id);
   await waitForTabComplete(created.id, 12000);
-  await injectVisibilityShield(created.id);
+  await ensureAvisoContentScript(created.id);
   return created.id;
 }
 
@@ -1774,6 +1951,116 @@ function sendTabMessageSafe(tabId, payload) {
   });
 }
 
+async function ensureAvisoContentScript(tabId) {
+  if (!tabId) return false;
+  const ping = await sendTabMessageSafe(tabId, { type: 'AVISO_PING' });
+  if (ping && ping.ok) return true;
+  if (!chrome.scripting) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabId, allFrames: false },
+      files: ['content-aviso.js'],
+    });
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tabId, allFrames: false },
+        files: ['content-captcha.js'],
+      });
+    } catch (_capErr) {}
+    await sleep(120);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function sendAvisoCommand(tabId, payload) {
+  let resp = await sendTabMessageSafe(tabId, payload);
+  if (resp) return resp;
+  const injected = await ensureAvisoContentScript(tabId);
+  if (!injected) return null;
+  resp = await sendTabMessageSafe(tabId, payload);
+  return resp;
+}
+
+async function waitForAvisoRowsReady(tabId, mode, maxWaitMs) {
+  if (!tabId || !chrome.scripting) {
+    await sleep(500);
+    return { ready: true, reason: 'no_scripting' };
+  }
+  const deadline = Date.now() + (maxWaitMs || 6000);
+  let settledPolls = 0;
+
+  while (Date.now() < deadline && runtimeState.running) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tabId, allFrames: false },
+        args: [mode],
+        func: function (scanMode) {
+          if (document.readyState !== 'complete') {
+            return { ready: false, complete: false };
+          }
+          const bodyTxt = ((document.body && document.body.innerText) || '').toLowerCase();
+          if (
+            bodyTxt.indexOf('404') !== -1 &&
+            (bodyTxt.indexOf('страница не найдена') !== -1 || bodyTxt.indexOf('not found') !== -1)
+          ) {
+            return { ready: true, reason: '404' };
+          }
+          const href = window.location.href.toLowerCase();
+          if (scanMode === 'youtube' && /tab=(?:lik|sub|exp)/.test(href)) {
+            return { ready: true, reason: 'filtered_tab' };
+          }
+
+          const btns = document.querySelectorAll('a, button, span[onclick], div[onclick], input[type="button"]');
+          for (let b = 0; b < btns.length; b += 1) {
+            const bt = (btns[b].innerText || btns[b].value || '').replace(/\s+/g, ' ').trim();
+            if (/подтвердить\s+просмотр|confirm\s+viewing|подтвердить\s+лайк|confirm\s+like|продолжить\s+просмотр|continue\s+viewing|начать\s+просмотр|начать\s+выполнение|start\s+execution/i.test(bt)) {
+              const r = btns[b].getBoundingClientRect();
+              if (r.width > 1 && r.height > 1) {
+                return { ready: true, reason: 'action_btn' };
+              }
+            }
+          }
+
+          const tokens =
+            scanMode === 'surfing'
+              ? ['просмотр сайта', 'view website', 'view site']
+              : ['просмотр видеоролика', 'watch the video', 'поставить лайк', 'like it'];
+          const nodes = document.querySelectorAll('span, div, td, p, small, b, strong');
+          for (let i = 0; i < nodes.length; i += 1) {
+            const t = (nodes[i].innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (!t || t.length > 90) continue;
+            for (let k = 0; k < tokens.length; k += 1) {
+              if (t.indexOf(tokens[k]) !== -1) {
+                const rect = nodes[i].getBoundingClientRect();
+                if (rect.width > 1 && rect.height > 1) {
+                  return { ready: true, reason: 'rows_visible' };
+                }
+              }
+            }
+          }
+
+          return { ready: false, complete: true };
+        },
+      });
+
+      const first = results && results[0] && results[0].result;
+      if (first && first.ready) {
+        return first;
+      }
+      if (first && first.complete) {
+        settledPolls += 1;
+        if (settledPolls >= 3) {
+          return { ready: true, reason: 'settled_empty' };
+        }
+      }
+    } catch (_e) {}
+    await sleep(250);
+  }
+  return { ready: false, reason: 'timeout' };
+}
+
 async function safeRemoveTab(tabId) {
   if (!tabId) return;
   try {
@@ -1781,78 +2068,2091 @@ async function safeRemoveTab(tabId) {
   } catch (_e) {}
 }
 
-function waitForOpenedTab(openerTabId, urlHintRegex, timeoutMs) {
-  return new Promise(function (resolve) {
-    let finished = false;
-    const beforeIds = new Set();
+async function snapshotTabIds() {
+  const map = new Set();
+  try {
+    const tabs = await chrome.tabs.query({});
+    tabs.forEach(function (t) {
+      if (t && t.id) map.add(t.id);
+    });
+  } catch (_e) {}
+  return map;
+}
 
-    chrome.tabs.query({}).then(function (tabs) {
-      tabs.forEach(function (t) {
-        beforeIds.add(t.id);
-      });
-    }).catch(function () {});
-
-    function finish(tabId) {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timeoutTimer);
-      clearInterval(pollTimer);
-      chrome.tabs.onCreated.removeListener(onCreated);
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      resolve(tabId || null);
-    }
-
-    const timeoutTimer = setTimeout(function () {
-      finish(null);
-    }, timeoutMs || 5000);
-
-    function onCreated(tab) {
-      if (tab && (tab.openerTabId === openerTabId || !beforeIds.has(tab.id))) {
-        const u = tab.pendingUrl || tab.url || '';
-        if (!u || urlHintRegex.test(u) || u === 'about:blank') {
-          finish(tab.id);
+async function detectNewOpenedTab(beforeSet, openerTabId, timeoutMs) {
+  const deadline = Date.now() + (timeoutMs || 6000);
+  while (Date.now() < deadline) {
+    try {
+      const tabs = await chrome.tabs.query({});
+      for (let i = 0; i < tabs.length; i += 1) {
+        const t = tabs[i];
+        if (t && t.id && !beforeSet.has(t.id) && t.id !== openerTabId) {
+          const u = t.pendingUrl || t.url || '';
+          if (!u || u === 'about:blank' || !/^(?:chrome|edge|kiwi|chrome-extension):/i.test(u)) {
+            return t.id;
+          }
         }
       }
-    }
+    } catch (_e) {}
+    await sleep(200);
+  }
+  return null;
+}
 
-    function onUpdated(tabId, _info, tab) {
-      if (!beforeIds.has(tabId) && tab && urlHintRegex.test(tab.url || '')) {
-        finish(tabId);
-      }
-    }
+async function clickWatchIntermediateStartButton(tabId) {
+  if (!tabId || !chrome.scripting) return { clicked: false, requiredSeconds: 0 };
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tabId, allFrames: true },
+      func: function () {
+        function isVis(el) {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) return false;
+          const s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        }
+        function parseRequiredSeconds() {
+          const txt = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim();
+          if (!txt) return 0;
+          const ctxMin = txt.match(
+            /(?:for\s+at\s+least|at\s+least|не\s+менее|минимум(?:\s+на)?)\s+(\d+(?:[.,]\d+)?)\s*(?:minutes?|mins?|мин(?:ут[аыу]?)?)\b/i
+          );
+          if (ctxMin) {
+            const mVal = parseFloat(ctxMin[1].replace(',', '.'));
+            if (mVal > 0 && mVal <= 120) return Math.round(mVal * 60);
+          }
+          const ctxSec = txt.match(
+            /(?:for\s+at\s+least|at\s+least|не\s+менее|минимум(?:\s+на)?)\s+(\d+)\s*(?:seconds?|secs?|сек(?:унд[аыу]?)?)\b/i
+          );
+          if (ctxSec) {
+            const sVal = parseInt(ctxSec[1], 10);
+            if (sVal > 0 && sVal <= 7200) return sVal;
+          }
+          const anyMin = txt.match(/\b(\d+(?:[.,]\d+)?)\s*(?:minutes?|mins?|минуты|минуту|минута|минут)\b/i);
+          if (anyMin) {
+            const mVal2 = parseFloat(anyMin[1].replace(',', '.'));
+            if (mVal2 > 0 && mVal2 <= 120) return Math.round(mVal2 * 60);
+          }
+          const anySec = txt.match(/\b(\d+)\s*(?:seconds?|secs?|секунды|секунду|секунда|секунд)\b/i);
+          if (anySec) {
+            const sVal2 = parseInt(anySec[1], 10);
+            if (sVal2 > 0 && sVal2 <= 7200) return sVal2;
+          }
+          return 0;
+        }
+        function tapEl(el) {
+          el.dataset.avisoStartClicked = '1';
+          try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_e) {}
+          const r = el.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (evName) {
+            try {
+              const Ctor = evName.indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+              el.dispatchEvent(
+                new Ctor(evName, { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 })
+              );
+            } catch (_e2) {
+              if (evName === 'click' && typeof el.click === 'function') el.click();
+            }
+          });
+          try {
+            if (typeof el.click === 'function') el.click();
+          } catch (_e3) {}
+        }
 
-    chrome.tabs.onCreated.addListener(onCreated);
-    chrome.tabs.onUpdated.addListener(onUpdated);
-
-    const pollTimer = setInterval(async function () {
-      try {
-        const tabs = await chrome.tabs.query({});
-        for (let i = 0; i < tabs.length; i += 1) {
-          const t = tabs[i];
-          if (!beforeIds.has(t.id) && t.id !== openerTabId) {
-            const u = t.pendingUrl || t.url || '';
-            if (urlHintRegex.test(u)) {
-              finish(t.id);
-              return;
+        const candidates = document.querySelectorAll(
+          'a, button, input[type="button"], input[type="submit"], [role="button"], .btn, div.btn, span.btn, span[onclick], div[onclick], span.button, div.button'
+        );
+        const patterns = [
+          /начать\s+просмотр/i,
+          /start\s+watching/i,
+          /start\s+viewing/i,
+          /приступить\s+к\s+просмотру/i,
+          /начать\s+выполнение/i,
+          /start\s+execution/i,
+        ];
+        for (let i = 0; i < candidates.length; i += 1) {
+          const el = candidates[i];
+          if (!isVis(el) || (el.dataset && el.dataset.avisoStartClicked === '1')) continue;
+          const txt = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt || txt.length > 90) continue;
+          if (/отказаться|refuse|жалоба|report|скрыть|hide|инструкция|instruction|подтвердить|confirm/i.test(txt)) {
+            continue;
+          }
+          for (let p = 0; p < patterns.length; p += 1) {
+            if (patterns[p].test(txt)) {
+              const requiredSeconds = parseRequiredSeconds();
+              tapEl(el);
+              return { clicked: true, label: txt, requiredSeconds: requiredSeconds };
             }
           }
         }
-      } catch (_e) {}
-    }, 250);
-  });
+        return { clicked: false, requiredSeconds: 0 };
+      },
+    });
+    if (Array.isArray(res)) {
+      for (let i = 0; i < res.length; i += 1) {
+        if (res[i] && res[i].result && res[i].result.clicked) {
+          return res[i].result;
+        }
+      }
+    }
+    return { clicked: false, requiredSeconds: 0 };
+  } catch (_e) {
+    return { clicked: false, requiredSeconds: 0 };
+  }
 }
 
-// ---------------- YouTube Automation Loop (Playback-Gated) ----------------
+async function waitForYouTubeViewerLoaded(viewerTabId, timeoutMs) {
+  let activeViewerTabId = viewerTabId;
+  let detectedRequiredSec = 0;
+  const deadline = Date.now() + (timeoutMs || 15000);
+  let lastStartAttemptAt = 0;
 
-async function runYouTubeLoop() {
-  if (ytLoopActive) return;
-  ytLoopActive = true;
-  await addLog('YouTube Watch/Like engine started.', 'ok');
+  while (Date.now() < deadline && runtimeState.running) {
+    try {
+      const tab = await chrome.tabs.get(activeViewerTabId);
+      const u = (tab && (tab.url || tab.pendingUrl)) || '';
+      if (u && u !== 'about:blank' && u.indexOf('aviso.bz/go') === -1 && /youtube\.com|youtu\.be/i.test(u)) {
+        return { loaded: true, viewerTabId: activeViewerTabId, requiredSeconds: detectedRequiredSec };
+      }
+
+      if (u && u !== 'about:blank' && tab.status === 'complete' && Date.now() - lastStartAttemptAt >= 700) {
+        lastStartAttemptAt = Date.now();
+        const beforeStartTabs = await snapshotTabIds();
+        const clickRes = await clickWatchIntermediateStartButton(activeViewerTabId);
+        if (clickRes && clickRes.clicked) {
+          if (clickRes.requiredSeconds > detectedRequiredSec) {
+            detectedRequiredSec = clickRes.requiredSeconds;
+          }
+          await addLog(
+            '[YT] Clicked "' +
+              (clickRes.label || 'Start Watching') +
+              '"' +
+              (detectedRequiredSec > 0 ? ' (read required duration: ' + detectedRequiredSec + 's)' : '') +
+              '.',
+            'info'
+          );
+          const spawnedTabId = await detectNewOpenedTab(beforeStartTabs, activeViewerTabId, 2000);
+          if (spawnedTabId && spawnedTabId !== activeViewerTabId) {
+            const oldInterId = activeViewerTabId;
+            activeViewerTabId = spawnedTabId;
+            await safeRemoveTab(oldInterId);
+            await chrome.tabs.update(activeViewerTabId, { active: true }).catch(function () {});
+            continue;
+          }
+        }
+      }
+    } catch (_e) {
+      return { loaded: false, viewerTabId: activeViewerTabId, requiredSeconds: detectedRequiredSec };
+    }
+    await sleep(250);
+  }
+  return { loaded: false, viewerTabId: activeViewerTabId, requiredSeconds: detectedRequiredSec };
+}
+
+async function forcePlayYouTubeMainWorld(viewerTabId) {
+  if (!viewerTabId || !chrome.scripting) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: viewerTabId, allFrames: false },
+      world: 'MAIN',
+      func: function () {
+        const video = document.querySelector('video');
+        if (video) {
+          video.muted = true;
+          if (!video.paused && !video.ended && video.readyState >= 2) {
+            return { ok: true, alreadyPlaying: true };
+          }
+        }
+        const mp = document.getElementById('movie_player');
+        if (mp) {
+          try { if (typeof mp.mute === 'function') mp.mute(); } catch (_e) {}
+          try { if (typeof mp.playVideo === 'function') mp.playVideo(); } catch (_e) {}
+        }
+        if (video) {
+          try {
+            video.muted = true;
+            const p = video.play();
+            if (p && typeof p.catch === 'function') p.catch(function () {});
+          } catch (_e2) {}
+        }
+
+        const stillPaused = !video || video.paused || video.ended || video.readyState < 2;
+        if (!stillPaused) {
+          return { ok: true, startedByApi: true };
+        }
+
+        function isVis(el) {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) return false;
+          const s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        }
+
+        function tapEl(el) {
+          const r = el.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (evName) {
+            try {
+              const Ctor = evName.indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+              el.dispatchEvent(
+                new Ctor(evName, { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 })
+              );
+            } catch (_e) {
+              if (evName === 'click' && typeof el.click === 'function') el.click();
+            }
+          });
+        }
+
+        const candidates = [
+          document.querySelector('.ytp-large-play-button'),
+          document.querySelector('.ytp-play-button[data-title-no-tooltip="Play"]'),
+          document.querySelector('.ytp-play-button[aria-label*="Play" i]'),
+          document.querySelector('.ytp-play-button[aria-label*="Воспроизвести" i]'),
+          document.querySelector('.ytp-play-button'),
+          document.querySelector('button[aria-label*="Play" i]'),
+          document.querySelector('button[aria-label*="Воспроизвести" i]'),
+          document.querySelector('.ytm-player-controls-overlay button'),
+          document.querySelector('.player-controls-content button'),
+          mp,
+          video,
+        ];
+        for (let i = 0; i < candidates.length; i += 1) {
+          const c = candidates[i];
+          if (!c || !isVis(c)) continue;
+          const lbl = ((c.getAttribute && (c.getAttribute('aria-label') || c.getAttribute('title'))) || '').toLowerCase();
+          if (lbl && (lbl.indexOf('pause') !== -1 || lbl.indexOf('пауза') !== -1)) {
+            continue;
+          }
+          tapEl(c);
+          return { ok: true, clickedCandidate: i };
+        }
+        return { ok: false };
+      },
+    });
+  } catch (_e) {}
+}
+
+async function clearAvisoCacheOnly() {
+  try {
+    if (chrome.browsingData && chrome.browsingData.remove) {
+      await chrome.browsingData.remove(
+        { origins: ['https://aviso.bz'] },
+        { cache: true, cacheStorage: true }
+      );
+    }
+  } catch (_e) {}
+}
+
+async function updateFloatingCountdownPill(tabId, opts) {
+  if (!tabId || !chrome.scripting) return;
+  const payload = opts || {};
+  const status = String(payload.status || 'WATCHING');
+  const label = String(payload.label || status);
+  const elapsedSec = Math.max(0, Number(payload.elapsedSec) || 0);
+  const targetSec = Math.max(0, Number(payload.targetSec) || 0);
+  const remainingSec = Math.max(0, Number(payload.remainingSec) || 0);
+  const counterText = String(payload.counterText || (targetSec > 0 ? Math.floor(elapsedSec) + 's / ' + Math.round(targetSec) + 's' : 'Preparing...'));
 
   try {
-    while (runtimeState.running && settingsState.ytEnabled) {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabId, allFrames: false },
+      args: [status, label, elapsedSec, targetSec, remainingSec, counterText],
+      func: function (st, lbl, elSec, tgtSec, remSec, cntText) {
+        if (!document.body) return;
+
+        // Inject keyframes & widget base styles once per document (Trusted Types safe)
+        if (!document.getElementById('aviso-pro-pill-styles')) {
+          const styleEl = document.createElement('style');
+          styleEl.id = 'aviso-pro-pill-styles';
+          styleEl.textContent =
+            '@keyframes avisoProPulse{0%,100%{transform:scale(1);opacity:1;}50%{transform:scale(1.38);opacity:0.55;}}' +
+            '@keyframes avisoProShimmer{0%{background-position:0% 50%;}100%{background-position:200% 50%;}}';
+          (document.head || document.documentElement).appendChild(styleEl);
+        }
+
+        let pill = document.getElementById('aviso-pro-countdown-pill');
+        if (!pill || !pill.querySelector('#aviso-pro-ring-prog')) {
+          if (pill && pill.parentNode) pill.parentNode.removeChild(pill);
+
+          pill = document.createElement('div');
+          pill.id = 'aviso-pro-countdown-pill';
+          pill.style.cssText =
+            'position:fixed;top:12px;right:12px;z-index:2147483647;pointer-events:none;' +
+            'background:rgba(10,6,22,0.90);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);' +
+            'border:1px solid rgba(168,85,247,0.55);border-radius:16px;' +
+            'box-shadow:0 8px 28px rgba(124,58,237,0.35);' +
+            'padding:10px 14px 12px;min-width:196px;max-width:280px;overflow:hidden;' +
+            'display:flex;align-items:center;gap:11px;' +
+            'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#f8fafc;';
+
+          // 40px x 40px SVG Ring wrapper
+          const ringWrap = document.createElement('div');
+          ringWrap.style.cssText =
+            'position:relative;width:40px;height:40px;flex-shrink:0;display:flex;align-items:center;justify-content:center;';
+
+          const svgNs = 'http://www.w3.org/2000/svg';
+          const svg = document.createElementNS(svgNs, 'svg');
+          svg.setAttribute('width', '40');
+          svg.setAttribute('height', '40');
+          svg.setAttribute('viewBox', '0 0 40 40');
+          svg.style.display = 'block';
+
+          const defs = document.createElementNS(svgNs, 'defs');
+          const grad = document.createElementNS(svgNs, 'linearGradient');
+          grad.setAttribute('id', 'avisoProPillGrad');
+          grad.setAttribute('x1', '0%');
+          grad.setAttribute('y1', '0%');
+          grad.setAttribute('x2', '100%');
+          grad.setAttribute('y2', '100%');
+          const stop1 = document.createElementNS(svgNs, 'stop');
+          stop1.setAttribute('offset', '0%');
+          stop1.setAttribute('stop-color', '#A855F7');
+          const stop2 = document.createElementNS(svgNs, 'stop');
+          stop2.setAttribute('offset', '100%');
+          stop2.setAttribute('stop-color', '#EC4899');
+          grad.appendChild(stop1);
+          grad.appendChild(stop2);
+          defs.appendChild(grad);
+          svg.appendChild(defs);
+
+          const trackCircle = document.createElementNS(svgNs, 'circle');
+          trackCircle.setAttribute('cx', '20');
+          trackCircle.setAttribute('cy', '20');
+          trackCircle.setAttribute('r', '16');
+          trackCircle.setAttribute('fill', 'none');
+          trackCircle.setAttribute('stroke', 'rgba(168,85,247,0.18)');
+          trackCircle.setAttribute('stroke-width', '3.5');
+          svg.appendChild(trackCircle);
+
+          const progCircle = document.createElementNS(svgNs, 'circle');
+          progCircle.id = 'aviso-pro-ring-prog';
+          progCircle.setAttribute('cx', '20');
+          progCircle.setAttribute('cy', '20');
+          progCircle.setAttribute('r', '16');
+          progCircle.setAttribute('fill', 'none');
+          progCircle.setAttribute('stroke', 'url(#avisoProPillGrad)');
+          progCircle.setAttribute('stroke-width', '3.5');
+          progCircle.setAttribute('stroke-linecap', 'round');
+          progCircle.setAttribute('stroke-dasharray', '100.53');
+          progCircle.setAttribute('stroke-dashoffset', '100.53');
+          progCircle.setAttribute('transform', 'rotate(-90 20 20)');
+          progCircle.style.transition = 'stroke-dashoffset 0.35s cubic-bezier(0.4, 0, 0.2, 1)';
+          svg.appendChild(progCircle);
+          ringWrap.appendChild(svg);
+
+          const ringSec = document.createElement('span');
+          ringSec.id = 'aviso-pro-ring-sec';
+          ringSec.style.cssText =
+            'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;' +
+            'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:800;color:#ffffff;';
+          ringSec.textContent = '00s';
+          ringWrap.appendChild(ringSec);
+          pill.appendChild(ringWrap);
+
+          // Right text info column
+          const infoCol = document.createElement('div');
+          infoCol.style.cssText = 'display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;';
+
+          const statusRow = document.createElement('div');
+          statusRow.style.cssText = 'display:flex;align-items:center;gap:6px;';
+
+          const dot = document.createElement('span');
+          dot.id = 'aviso-pro-dot';
+          dot.style.cssText =
+            'width:7px;height:7px;border-radius:999px;flex-shrink:0;' +
+            'animation:avisoProPulse 1.3s ease-in-out infinite;';
+          statusRow.appendChild(dot);
+
+          const statusLbl = document.createElement('span');
+          statusLbl.id = 'aviso-pro-status-lbl';
+          statusLbl.style.cssText =
+            'font-size:10px;font-weight:800;letter-spacing:0.45px;text-transform:uppercase;white-space:nowrap;';
+          statusRow.appendChild(statusLbl);
+          infoCol.appendChild(statusRow);
+
+          const counterLbl = document.createElement('div');
+          counterLbl.id = 'aviso-pro-counter-lbl';
+          counterLbl.style.cssText =
+            'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:700;color:#e9d5ff;white-space:nowrap;';
+          infoCol.appendChild(counterLbl);
+
+          pill.appendChild(infoCol);
+
+          // Bottom 3px shimmer progress bar
+          const barTrack = document.createElement('div');
+          barTrack.style.cssText =
+            'position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(168,85,247,0.16);overflow:hidden;';
+          const barFill = document.createElement('div');
+          barFill.id = 'aviso-pro-bar-fill';
+          barFill.style.cssText =
+            'height:100%;width:0%;' +
+            'background:linear-gradient(90deg,#7c3aed,#a855f7,#ec4899,#a855f7);' +
+            'background-size:200% 100%;' +
+            'animation:avisoProShimmer 1.8s linear infinite;' +
+            'transition:width 0.35s cubic-bezier(0.4, 0, 0.2, 1);';
+          barTrack.appendChild(barFill);
+          pill.appendChild(barTrack);
+
+          document.body.appendChild(pill);
+        }
+
+        // Smoothly mutate existing widget nodes without destroying SVG transitions
+        const CIRCUMFERENCE = 100.53096;
+        const ratio = tgtSec > 0 ? Math.max(0, Math.min(1, elSec / tgtSec)) : 0;
+        const dashOffset = (CIRCUMFERENCE * (1 - ratio)).toFixed(2);
+        const pct = Math.min(100, Math.round(ratio * 100));
+
+        const progCircleEl = pill.querySelector('#aviso-pro-ring-prog');
+        const ringSecEl = pill.querySelector('#aviso-pro-ring-sec');
+        const dotEl = pill.querySelector('#aviso-pro-dot');
+        const statusLblEl = pill.querySelector('#aviso-pro-status-lbl');
+        const counterLblEl = pill.querySelector('#aviso-pro-counter-lbl');
+        const barFillEl = pill.querySelector('#aviso-pro-bar-fill');
+
+        if (progCircleEl) {
+          progCircleEl.setAttribute('stroke-dashoffset', dashOffset);
+        }
+        if (ringSecEl) {
+          ringSecEl.textContent = tgtSec > 0 ? String(Math.ceil(remSec)).padStart(2, '0') + 's' : '...';
+        }
+
+        let dotColor = '#10B981';
+        let lblColor = '#6EE7B7';
+        let borderColor = 'rgba(168, 85, 247, 0.55)';
+        if (st === 'PAUSED') {
+          dotColor = '#F59E0B';
+          lblColor = '#FCD34D';
+          borderColor = 'rgba(245, 158, 11, 0.60)';
+        } else if (st === 'AD') {
+          dotColor = '#38BDF8';
+          lblColor = '#BAE6FD';
+          borderColor = 'rgba(56, 189, 248, 0.60)';
+        } else if (st === 'CONFIRMING' || st === 'WAITING') {
+          dotColor = '#A855F7';
+          lblColor = '#E9D5FF';
+        }
+
+        pill.style.borderColor = borderColor;
+        if (dotEl) {
+          dotEl.style.backgroundColor = dotColor;
+          dotEl.style.boxShadow = '0 0 8px ' + dotColor;
+        }
+        if (statusLblEl) {
+          statusLblEl.style.color = lblColor;
+          statusLblEl.textContent = lbl;
+        }
+        if (counterLblEl) {
+          counterLblEl.textContent = cntText;
+        }
+        if (barFillEl) {
+          barFillEl.style.width = pct + '%';
+        }
+      },
+    });
+  } catch (_e) {}
+}
+
+// ---------------- Sequential YouTube Video -> Surfing Engine ----------------
+
+async function wakeBackgroundMainTab(tabId) {
+  if (!tabId || !chrome.scripting) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabId, allFrames: false },
+      func: function () {
+        window.__avisoWakeTs = Date.now();
+        return document.readyState;
+      },
+    });
+  } catch (_e) {}
+}
+
+async function returnToAvisoMainTab(preferredTabId, viewerTabIdToClose, pathPart) {
+  const safePath = pathPart || 'tasks-youtube';
+  const fallbackUrl = safePath === 'tasks-surf' ? CFG.AVISO_SURF_URL : CFG.AVISO_YOUTUBE_URL;
+
+  if (viewerTabIdToClose && viewerTabIdToClose !== preferredTabId) {
+    await safeRemoveTab(viewerTabIdToClose);
+  }
+
+  let targetTabId = null;
+  if (preferredTabId) {
+    try {
+      const tab = await chrome.tabs.get(preferredTabId);
+      const u = (tab && (tab.url || tab.pendingUrl)) || '';
+      if (tab && tab.id && u.indexOf('aviso.bz') !== -1) {
+        targetTabId = tab.id;
+      }
+    } catch (_e) {}
+  }
+
+  if (!targetTabId) {
+    try {
+      const allTabs = await chrome.tabs.query({});
+      const exact = allTabs.find(function (t) {
+        const u = (t && (t.url || t.pendingUrl)) || '';
+        return u.indexOf('aviso.bz/' + safePath) !== -1;
+      });
+      const anyAviso =
+        exact ||
+        allTabs.find(function (t) {
+          const u = (t && (t.url || t.pendingUrl)) || '';
+          return u.indexOf('aviso.bz/') !== -1 && u.indexOf('/go/') === -1;
+        });
+      if (anyAviso && anyAviso.id) {
+        targetTabId = anyAviso.id;
+      }
+    } catch (_e) {}
+  }
+
+  if (!targetTabId) {
+    const created = await chrome.tabs.create({ url: fallbackUrl, active: true }).catch(function () {
+      return null;
+    });
+    if (created && created.id) {
+      targetTabId = created.id;
+      await waitForTabComplete(targetTabId, 8000);
+    }
+  }
+
+  if (!targetTabId) return preferredTabId || null;
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await chrome.tabs.update(targetTabId, {
+        active: true,
+        highlighted: true,
+        autoDiscardable: false,
+      });
+    } catch (_e) {
+      try {
+        await chrome.tabs.update(targetTabId, { active: true });
+      } catch (_e2) {}
+    }
+    await sleep(120);
+    try {
+      const checkTab = await chrome.tabs.get(targetTabId);
+      if (checkTab && checkTab.active) {
+        if (checkTab.status !== 'complete') {
+          await waitForTabComplete(targetTabId, 6000);
+        }
+        break;
+      }
+    } catch (_e) {}
+  }
+
+  await ensureAvisoContentScript(targetTabId);
+  return targetTabId;
+}
+
+async function directClickConfirmOnTab(tabId, likeOnly) {
+  if (!tabId || !chrome.scripting) return { clicked: false };
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tabId, allFrames: true },
+      args: [Boolean(likeOnly)],
+      func: function (onlyLikeFlag) {
+        function isVis(el) {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) return false;
+          const s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        }
+        const bodyTxt = ((document.body && document.body.innerText) || '').toLowerCase();
+        if (bodyTxt.indexOf('задача выполнена') !== -1 || bodyTxt.indexOf('task completed') !== -1) {
+          return { clicked: true, completed: true };
+        }
+        const els = document.querySelectorAll(
+          'a, button, input[type="button"], input[type="submit"], [role="button"], .btn, div.btn, span.btn, span[onclick], div[onclick], span.button, div.button'
+        );
+        const patterns = onlyLikeFlag
+          ? [/подтвердить\s+лайк/i, /confirm\s+like/i]
+          : [
+              /подтвердить\s+просмотр/i,
+              /confirm\s+view(?:ing)?/i,
+              /подтвердить\s+лайк/i,
+              /confirm\s+like/i,
+              /подтвердить\s+выполнение/i,
+              /^подтвердить$/i,
+              /^проверить$/i,
+            ];
+        for (let i = 0; i < els.length; i += 1) {
+          const el = els[i];
+          if (!isVis(el) || (el.dataset && el.dataset.avisoClicked === '1')) continue;
+          const t = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!t || t.length > 90) continue;
+          if (/отказаться|refuse|жалоба|report|скрыть|hide|инструкция|instruction/i.test(t)) continue;
+          for (let p = 0; p < patterns.length; p += 1) {
+            if (patterns[p].test(t)) {
+              el.dataset.avisoClicked = '1';
+              try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_e) {}
+              try {
+                if (typeof el.click === 'function') {
+                  el.click();
+                  return { clicked: true };
+                }
+              } catch (_e2) {}
+              el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+              return { clicked: true };
+            }
+          }
+        }
+        return { clicked: false };
+      },
+    });
+    if (Array.isArray(res)) {
+      for (let i = 0; i < res.length; i += 1) {
+        if (res[i] && res[i].result && res[i].result.clicked) {
+          return res[i].result;
+        }
+      }
+    }
+    return { clicked: false };
+  } catch (_e) {
+    return { clicked: false };
+  }
+}
+
+async function checkMainTabConfirmState(mainTabId) {
+  if (!mainTabId || !chrome.scripting) return { confirmButtonReady: false, remainingSec: null };
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: mainTabId, allFrames: true },
+      func: function () {
+        function isVis(el) {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) return false;
+          const s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        }
+        const bodyTxt = ((document.body && document.body.innerText) || '').toLowerCase();
+        if (bodyTxt.indexOf('задача выполнена') !== -1 || bodyTxt.indexOf('task completed') !== -1) {
+          return { confirmButtonReady: false, alreadyCompleted: true, stuckMessage: false, remainingSec: 0 };
+        }
+        const remMatch = bodyTxt.match(/(?:осталось|left|remaining)\s*:?\s*(\d+)\s*(?:сек|sec)/i);
+        const remainingSec = remMatch ? parseInt(remMatch[1], 10) : null;
+        const els = document.querySelectorAll(
+          'a, button, input[type="button"], input[type="submit"], [role="button"], .btn, div.btn, span.btn, span[onclick], div[onclick], span.button, div.button'
+        );
+        for (let i = 0; i < els.length; i += 1) {
+          const el = els[i];
+          if (!isVis(el)) continue;
+          const t = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (!t || t.length > 90) continue;
+          if (/отказаться|refuse|жалоба|report|скрыть|hide|инструкция|instruction/.test(t)) continue;
+          if (
+            t.indexOf('подтвердить просмотр') !== -1 ||
+            /confirm\s+view(?:ing)?/.test(t) ||
+            t.indexOf('подтвердить лайк') !== -1 ||
+            t.indexOf('confirm like') !== -1 ||
+            t.indexOf('подтвердить выполнение') !== -1 ||
+            t === 'подтвердить' ||
+            t === 'проверить'
+          ) {
+            return { confirmButtonReady: true, alreadyCompleted: false, stuckMessage: false, remainingSec: 0 };
+          }
+        }
+        const stuck =
+          bodyTxt.indexOf('задание не завершено') !== -1 ||
+          bodyTxt.indexOf('продолжить просмотр') !== -1 ||
+          bodyTxt.indexOf('continue viewing') !== -1;
+        return {
+          confirmButtonReady: false,
+          alreadyCompleted: false,
+          stuckMessage: stuck,
+          remainingSec: remainingSec,
+        };
+      },
+    });
+    if (Array.isArray(res)) {
+      for (let i = 0; i < res.length; i += 1) {
+        const r = res[i] && res[i].result;
+        if (r && (r.confirmButtonReady || r.alreadyCompleted)) return r;
+      }
+      if (res[0] && res[0].result) return res[0].result;
+    }
+    return { confirmButtonReady: false, remainingSec: null };
+  } catch (_e) {
+    return { confirmButtonReady: false, remainingSec: null };
+  }
+}
+
+async function clickLikeIntermediateButton(tabId, isInterTab) {
+  if (!tabId || !chrome.scripting) return { clicked: false };
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tabId, allFrames: false },
+      args: [Boolean(isInterTab)],
+      func: function (interPageFlag) {
+        function isVis(el) {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) return false;
+          const s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        }
+        function clickEl(el) {
+          el.dataset.avisoClicked = '1';
+          try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_e) {}
+          if (typeof el.click === 'function') {
+            el.click();
+            return true;
+          }
+          el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+          return true;
+        }
+
+        const isGoLikePage = interPageFlag || window.location.href.toLowerCase().indexOf('youtube-start-like') !== -1 || window.location.href.toLowerCase().indexOf('/go/') !== -1;
+        const els = document.querySelectorAll('a, button, input[type="button"], input[type="submit"], span[onclick], div[onclick], span.button, div.button');
+
+        // Priority A: "Начать выполнение" / "Start execution"
+        for (let i = 0; i < els.length; i += 1) {
+          const el = els[i];
+          if (!isVis(el) || (el.dataset && el.dataset.avisoClicked === '1')) continue;
+          const t = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (!t || t.length > 80) continue;
+          if (/отказаться|refuse|жалоба|report|скрыть|hide|инструкция|instruction|подтвердить|confirm/.test(t)) continue;
+          if (/начать\s+выполнение|start\s+execution|приступить\s+к\s+выполнению/.test(t)) {
+            clickEl(el);
+            return { clicked: true, kind: 'start_exec' };
+          }
+        }
+
+        // Priority B: Blue "Поставить лайк" / "Put like" / "Like" button (on youtube-start-like or inline action panel)
+        for (let j = 0; j < els.length; j += 1) {
+          const el2 = els[j];
+          if (!isVis(el2) || (el2.dataset && el2.dataset.avisoClicked === '1')) continue;
+          if (el2.closest && el2.closest('.tabs, .nav-tabs, [role="tablist"], .tasks-nav, .filter')) continue;
+          const t2 = (el2.innerText || el2.value || el2.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (!t2 || t2.length > 60) continue;
+          if (/отказаться|refuse|жалоба|report|скрыть|hide|инструкция|instruction|подтвердить|confirm/.test(t2)) continue;
+          const looksLikeButton =
+            isGoLikePage ||
+            el2.tagName === 'BUTTON' ||
+            el2.tagName === 'INPUT' ||
+            (el2.className && /btn|button|go-link|start/i.test(String(el2.className)));
+          if (!looksLikeButton) continue;
+          if (/^(?:поставить\s+лайк|put\s+like|like\s+video|like\s+it|like)$/i.test(t2)) {
+            clickEl(el2);
+            return { clicked: true, kind: 'put_like' };
+          }
+        }
+
+        return { clicked: false };
+      },
+    });
+    return (res && res[0] && res[0].result) || { clicked: false };
+  } catch (_e) {
+    return { clicked: false };
+  }
+}
+
+async function clickYouTubeLikeButtonMainWorld(viewerTabId, checkOnly) {
+  if (!viewerTabId || !chrome.scripting) return { found: false, pressed: false };
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: viewerTabId, allFrames: false },
+      world: 'MAIN',
+      args: [Boolean(checkOnly)],
+      func: function (verifyOnlyFlag) {
+        function isVis(el) {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) return false;
+          const s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        }
+
+        function findLeftLikeButton() {
+          const prioritySelectors = [
+            'ytd-segmented-like-dislike-button-renderer like-button-view-model button',
+            'ytm-slim-video-action-bar-renderer like-button-view-model button',
+            'like-button-view-model button',
+            '#segmented-like-button button',
+          ];
+          for (let i = 0; i < prioritySelectors.length; i += 1) {
+            const btn = document.querySelector(prioritySelectors[i]);
+            if (btn && isVis(btn) && !(btn.closest && btn.closest('dislike-button-view-model, #segmented-dislike-button'))) {
+              return btn;
+            }
+          }
+
+          const allBtns = document.querySelectorAll('button');
+          for (let j = 0; j < allBtns.length; j += 1) {
+            const b = allBtns[j];
+            if (!isVis(b)) continue;
+            if (b.closest && b.closest('dislike-button-view-model, #segmented-dislike-button')) continue;
+            const aria = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+            if (!aria) continue;
+            if (aria.indexOf('dislike') !== -1 || aria.indexOf('не нравится') !== -1) continue;
+            if (aria.indexOf('like') !== -1 || aria.indexOf('нравится') !== -1) {
+              return b;
+            }
+          }
+          return null;
+        }
+
+        const likeBtn = findLeftLikeButton();
+        if (!likeBtn) {
+          return { found: false, pressed: false };
+        }
+
+        const alreadyPressed = likeBtn.getAttribute('aria-pressed') === 'true';
+        if (verifyOnlyFlag || alreadyPressed) {
+          return { found: true, pressed: alreadyPressed, alreadyLiked: alreadyPressed, clicked: false };
+        }
+
+        try {
+          likeBtn.scrollIntoView({ block: 'center', inline: 'nearest' });
+        } catch (_e) {}
+
+        const rect = likeBtn.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function (evName) {
+          try {
+            const Ctor = evName.indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+            likeBtn.dispatchEvent(
+              new Ctor(evName, { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 })
+            );
+          } catch (_e2) {}
+        });
+        try {
+          if (typeof likeBtn.click === 'function') {
+            likeBtn.click();
+          } else {
+            likeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 }));
+          }
+        } catch (_e3) {}
+
+        return { found: true, pressed: likeBtn.getAttribute('aria-pressed') === 'true', alreadyLiked: false, clicked: true };
+      },
+    });
+    return (res && res[0] && res[0].result) || { found: false, pressed: false };
+  } catch (_e) {
+    return { found: false, pressed: false };
+  }
+}
+
+async function skipAdOnLikeViewerIfAny(viewerTabId, maxWaitMs) {
+  const deadline = Date.now() + (maxWaitMs || 20000);
+  while (runtimeState.running && settingsState.ytEnabled && Date.now() < deadline) {
+    try {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: viewerTabId, allFrames: false },
+        func: function () {
+          function isVis(el) {
+            if (!el || !el.getBoundingClientRect) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 1 || r.height <= 1) return false;
+            const s = window.getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+          }
+          function tap(el) {
+            const r = el.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (evName) {
+              try {
+                const Ctor = evName.indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+                el.dispatchEvent(new Ctor(evName, { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 }));
+              } catch (_e) {
+                if (evName === 'click' && typeof el.click === 'function') el.click();
+              }
+            });
+          }
+          const v = document.querySelector('video');
+          if (v) {
+            v.muted = true;
+            if (v.paused) v.play().catch(function () {});
+          }
+          const adShowing = Boolean(
+            document.querySelector(
+              '.html5-video-player.ad-showing, .html5-video-player.ad-interrupting, .ytp-ad-player-overlay, .ytp-ad-preview-container'
+            )
+          );
+          if (!adShowing) {
+            return { adShowing: false };
+          }
+          const skipSelectors = [
+            '.ytp-skip-ad-button',
+            '.ytp-ad-skip-button',
+            '.ytp-ad-skip-button-modern',
+            '.ytp-ad-skip-button-container button',
+            'button[id^="skip-button"]',
+            '[class*="skip-ad"]',
+          ];
+          for (let s = 0; s < skipSelectors.length; s += 1) {
+            const btn = document.querySelector(skipSelectors[s]);
+            if (btn && isVis(btn)) {
+              tap(btn);
+              break;
+            }
+          }
+          const allB = document.querySelectorAll('button, div[role="button"]');
+          for (let b = 0; b < allB.length; b += 1) {
+            const txt = (allB[b].innerText || '').trim();
+            if (/^(skip|skip ad|skip ads|пропустить|пропустить рекламу|skip\s*▶)$/i.test(txt) && isVis(allB[b])) {
+              tap(allB[b]);
+              break;
+            }
+          }
+          return { adShowing: true };
+        },
+      });
+      const r = res && res[0] && res[0].result;
+      if (r && !r.adShowing) {
+        return true;
+      }
+      updateFloatingCountdownPill(viewerTabId, {
+        status: 'AD',
+        label: 'SKIPPING AD',
+        elapsedSec: 0,
+        targetSec: 0,
+        remainingSec: 0,
+        counterText: 'Skipping Ad...',
+      });
+    } catch (_e) {
+      return false;
+    }
+    await sleep(500);
+  }
+  return false;
+}
+
+async function executeYouTubeLikeTask(mainTabId, beforeTabs, scanResp) {
+  await addLog('[YT LIKE] Clicked Like task: "' + (scanResp.title || 'Like Video') + '"', 'info');
+  runtimeState.activeTaskLabel = 'Like: ' + (scanResp.title || 'Like Video');
+  runtimeState.ytPlaybackState = 'WAITING';
+  runtimeState.lastHeartbeatMs = Date.now();
+  await persistRuntime();
+  broadcastStatus();
+
+  // 200ms fast poller (up to 5s + extra 3s if intermediate put_like clicked)
+  let interTabId = null;
+  let viewerTabId = null;
+  let putLikeClickedAt = 0;
+  let fallbackUsed = false;
+  const startedPollAt = Date.now();
+
+  while (runtimeState.running && settingsState.ytEnabled) {
+    const elapsed = Date.now() - startedPollAt;
+    const maxBudget = putLikeClickedAt > 0 ? Math.max(5000, putLikeClickedAt - startedPollAt + 4000) : 5000;
+    if (elapsed >= maxBudget) break;
+
+    try {
+      const tabs = await chrome.tabs.query({});
+      for (let i = 0; i < tabs.length; i += 1) {
+        const t = tabs[i];
+        if (!t || !t.id || t.id === mainTabId || beforeTabs.has(t.id)) continue;
+        const u = t.pendingUrl || t.url || '';
+        if (/youtube\.com|youtu\.be/i.test(u) && u.indexOf('aviso.bz/go') === -1) {
+          viewerTabId = t.id;
+          break;
+        }
+        if (!interTabId && (!u || u === 'about:blank' || /aviso\.bz/i.test(u))) {
+          interTabId = t.id;
+        }
+      }
+      if (!viewerTabId && interTabId) {
+        try {
+          const iTab = await chrome.tabs.get(interTabId);
+          const iu = (iTab && (iTab.url || iTab.pendingUrl)) || '';
+          if (/youtube\.com|youtu\.be/i.test(iu) && iu.indexOf('aviso.bz/go') === -1) {
+            viewerTabId = interTabId;
+            interTabId = null;
+          }
+        } catch (_e) {
+          interTabId = null;
+        }
+      }
+      if (!viewerTabId) {
+        try {
+          const mTab = await chrome.tabs.get(mainTabId);
+          const mu = (mTab && (mTab.url || mTab.pendingUrl)) || '';
+          if (/youtube\.com|youtu\.be/i.test(mu) && mu.indexOf('aviso.bz/go') === -1) {
+            viewerTabId = mainTabId;
+          }
+        } catch (_e) {}
+      }
+    } catch (_e) {}
+
+    if (viewerTabId) break;
+
+    if (interTabId) {
+      await chrome.tabs.update(interTabId, { active: true }).catch(function () {});
+      const interRes = await clickLikeIntermediateButton(interTabId, true);
+      if (interRes && interRes.clicked && interRes.kind === 'put_like') {
+        putLikeClickedAt = Date.now();
+      }
+    } else {
+      const mainRes = await clickLikeIntermediateButton(mainTabId, false);
+      if (mainRes && mainRes.clicked && mainRes.kind === 'put_like') {
+        putLikeClickedAt = Date.now();
+      } else if (!fallbackUsed && elapsed >= 1400) {
+        fallbackUsed = true;
+        await sendAvisoCommand(mainTabId, { type: 'FALLBACK_CLICK_LINK' });
+      }
+    }
+
+    await sleep(200);
+  }
+
+  if (!viewerTabId) {
+    await addLog('[YT LIKE] YouTube video tab did not open; reloading Aviso queue cleanly.', 'warn');
+    if (interTabId && interTabId !== mainTabId) await safeRemoveTab(interTabId);
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(mainTabId, 10000);
+    await waitForAvisoRowsReady(mainTabId, 'youtube', 6000);
+    return 'RETRY';
+  }
+
+  runtimeState.ytViewerTabId = viewerTabId !== mainTabId ? viewerTabId : null;
+  await pinTabAlive(viewerTabId);
+  await pinTabAlive(mainTabId);
+
+  if (viewerTabId !== mainTabId) {
+    await chrome.tabs.update(viewerTabId, { active: true }).catch(function () {});
+  }
+  await waitForYouTubeViewerLoaded(viewerTabId, 12000);
+  await waitForTabComplete(viewerTabId, 8000);
+  await injectVisibilityShield(viewerTabId);
+
+  updateFloatingCountdownPill(viewerTabId, {
+    status: 'WAITING',
+    label: 'LIKE TASK',
+    elapsedSec: 0,
+    targetSec: 0,
+    remainingSec: 0,
+    counterText: 'Loading Video...',
+  });
+
+  // Wait 2.5s for YouTube page load & action bar hydration
+  await sleep(2500);
+  await forcePlayYouTubeMainWorld(viewerTabId);
+  await skipAdOnLikeViewerIfAny(viewerTabId, 20000);
+
+  if (!runtimeState.running || !settingsState.ytEnabled) {
+    if (viewerTabId !== mainTabId) await safeRemoveTab(viewerTabId);
+    if (interTabId && interTabId !== mainTabId && interTabId !== viewerTabId) await safeRemoveTab(interTabId);
+    runtimeState.ytViewerTabId = null;
+    await persistRuntime();
+    return 'STOPPED';
+  }
+
+  updateFloatingCountdownPill(viewerTabId, {
+    status: 'WATCHING',
+    label: 'CLICKING LIKE',
+    elapsedSec: 1,
+    targetSec: 3,
+    remainingSec: 2,
+    counterText: 'Clicking Thumbs Up...',
+  });
+
+  // Attempt 1: Click left Like thumbs-up button in MAIN world
+  let likeState = await clickYouTubeLikeButtonMainWorld(viewerTabId, false);
+  await sleep(1500);
+  let verifyState = await clickYouTubeLikeButtonMainWorld(viewerTabId, true);
+
+  // Retry once if aria-pressed !== 'true'
+  if (!verifyState.pressed) {
+    likeState = await clickYouTubeLikeButtonMainWorld(viewerTabId, false);
+    await sleep(1500);
+    verifyState = await clickYouTubeLikeButtonMainWorld(viewerTabId, true);
+  }
+
+  const likedOk = Boolean(verifyState.pressed || likeState.alreadyLiked || likeState.clicked);
+  if (likedOk) {
+    updateFloatingCountdownPill(viewerTabId, {
+      status: 'WATCHING',
+      label: 'LIKED',
+      elapsedSec: 3,
+      targetSec: 3,
+      remainingSec: 0,
+      counterText: 'Waiting 2s before confirm...',
+    });
+    await addLog('[YT LIKE] Thumbs-up Like ' + (verifyState.pressed ? 'verified (aria-pressed=true).' : 'clicked.'), 'ok');
+    await sleep(2000);
+  } else {
+    await addLog('[YT LIKE] Like button not found on YouTube page.', 'warn');
+  }
+
+  // Keep viewerTabId open, silently poll mainTabId every 300ms (up to 8s) for "Подтвердить лайк" / "Confirm like"
+  runtimeState.ytPlaybackState = 'CONFIRMING';
+  await persistRuntime();
+  broadcastStatus();
+
+  if (viewerTabId === mainTabId) {
+    try {
+      await chrome.tabs.goBack(mainTabId);
+      await waitForTabComplete(mainTabId, 8000);
+    } catch (_e) {}
+  } else {
+    const confirmPollDeadline = Date.now() + 8000;
+    while (runtimeState.running && settingsState.ytEnabled && Date.now() < confirmPollDeadline) {
+      updateFloatingCountdownPill(viewerTabId, {
+        status: 'CONFIRMING',
+        label: 'CONFIRMING LIKE',
+        elapsedSec: 3,
+        targetSec: 3,
+        remainingSec: 0,
+        counterText: 'Checking Aviso Confirm...',
+      });
+      const bgCheck = await checkMainTabConfirmState(mainTabId);
+      if (bgCheck.confirmButtonReady || bgCheck.alreadyCompleted) break;
+      await sleep(300);
+    }
+  }
+
+  if (interTabId && interTabId !== mainTabId && interTabId !== viewerTabId) {
+    await safeRemoveTab(interTabId);
+    interTabId = null;
+  }
+
+  // Close viewer tab first & reliably return to ytMainTabId to click "Подтвердить лайк"
+  let activeMainTabId = mainTabId;
+  if (viewerTabId === mainTabId) {
+    for (let b = 0; b < 3; b += 1) {
+      try {
+        const t = await chrome.tabs.get(mainTabId);
+        if (t && t.url && t.url.indexOf('aviso.bz') !== -1) break;
+        await chrome.tabs.goBack(mainTabId);
+        await waitForTabComplete(mainTabId, 6000);
+      } catch (_e) {
+        break;
+      }
+    }
+    activeMainTabId = await returnToAvisoMainTab(mainTabId, null, 'tasks-youtube');
+  } else {
+    activeMainTabId = await returnToAvisoMainTab(mainTabId, viewerTabId, 'tasks-youtube');
+  }
+  runtimeState.ytMainTabId = activeMainTabId;
+  runtimeState.ytViewerTabId = null;
+  await sleep(200);
+
+  let confirmed = false;
+  const clickDeadline = Date.now() + 6000;
+  while (runtimeState.running && settingsState.ytEnabled && Date.now() < clickDeadline) {
+    const cRes = await sendAvisoCommand(activeMainTabId, { type: 'TRY_CLICK_CONFIRM_ONCE', likeOnly: true });
+    if (cRes && cRes.clicked) {
+      confirmed = true;
+      if (cRes.balance) runtimeState.balance = cRes.balance;
+      break;
+    }
+    const cResAny = await sendAvisoCommand(activeMainTabId, { type: 'TRY_CLICK_CONFIRM_ONCE' });
+    if (cResAny && cResAny.clicked) {
+      confirmed = true;
+      if (cResAny.balance) runtimeState.balance = cResAny.balance;
+      break;
+    }
+    const directRes = await directClickConfirmOnTab(activeMainTabId, false);
+    if (directRes && directRes.clicked) {
+      confirmed = true;
+      break;
+    }
+    await sleep(250);
+  }
+
+  await sleep(2500);
+  try {
+    const checkRes = await sendAvisoCommand(activeMainTabId, { type: 'CHECK_CONFIRM_COMPLETION' });
+    if (checkRes && checkRes.balance) runtimeState.balance = checkRes.balance;
+  } catch (_e) {}
+
+  runtimeState.ytViewerTabId = null;
+  runtimeState.ytPlaybackState = 'IDLE';
+  mainTabId = activeMainTabId;
+
+  if (confirmed) {
+    runtimeState.ytCount += 1;
+    await addLog('[YT LIKE] Like confirmed! Total YT: ' + runtimeState.ytCount, 'ok');
+  } else {
+    await addLog('[YT LIKE] Confirm button missing; refusing/refreshing Aviso cleanly.', 'warn');
+    await sendAvisoCommand(mainTabId, { type: 'REFUSE_ACTIVE_TASK' });
+    await sleep(500);
+  }
+
+  await clearAvisoCacheOnly();
+  await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+  await waitForTabComplete(mainTabId, 10000);
+  await waitForAvisoRowsReady(mainTabId, 'youtube', 6000);
+  runtimeState.lastHeartbeatMs = Date.now();
+  await persistRuntime();
+  broadcastStatus();
+  return 'DONE_LIKE';
+}
+
+async function executeOneYouTubeStep(watchOnly, skipDoubleReload) {
+  if (runtimeState.ytViewerTabId) {
+    await safeRemoveTab(runtimeState.ytViewerTabId);
+    runtimeState.ytViewerTabId = null;
+    await persistRuntime();
+  }
+
+  const mainTabId = await getOrOpenMainTab(runtimeState.ytMainTabId, CFG.AVISO_YOUTUBE_URL);
+  runtimeState.ytMainTabId = mainTabId;
+  runtimeState.currentMode = 'youtube';
+  await pinTabAlive(mainTabId);
+  await chrome.tabs.update(mainTabId, { active: true }).catch(function () {});
+  await waitForAvisoRowsReady(mainTabId, 'youtube', 6000);
+  activateSilentKeepAliveAudio().catch(function () {});
+
+  const beforeTabs = await snapshotTabIds();
+  let scanResp = await sendAvisoCommand(mainTabId, { type: 'SCAN_OR_START_YT', watchOnly: Boolean(watchOnly) });
+
+  if (!scanResp) {
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(mainTabId, 4000);
+    await sleep(300);
+    return 'RETRY';
+  }
+
+  if (scanResp.balance) {
+    runtimeState.balance = scanResp.balance;
+  }
+
+  if (scanResp.redirected) {
+    await waitForTabComplete(mainTabId, 4000);
+    await waitForAvisoRowsReady(mainTabId, 'youtube', 4000);
+    return 'RETRY';
+  }
+
+  if (scanResp.action === 'CONFIRMED_ORPHAN') {
+    runtimeState.ytCount += 1;
+    await addLog('Confirmed pending orphan YouTube task (' + (scanResp.orphanKind || 'watch') + ').', 'ok');
+    await sleep(1500);
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(mainTabId, 10000);
+    await waitForAvisoRowsReady(mainTabId, 'youtube', 6000);
+    await persistRuntime();
+    broadcastStatus();
+    return scanResp.orphanKind === 'like' ? 'DONE_LIKE' : 'DONE_ONE';
+  }
+
+  if (scanResp.action === 'REFUSED_STUCK') {
+    await addLog('[YT] Refused stuck incomplete task to unblock queue.', 'warn');
+    await sleep(800);
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(mainTabId, 8000);
+    return 'RETRY';
+  }
+
+  // Verify 0 tasks cleanly without blocking fast search mode
+  if (scanResp.action === 'NONE_AVAILABLE') {
+    if (skipDoubleReload) {
+      return 'SWITCH_TO_SURFING';
+    }
+    await addLog(
+      '[YT] Scan 1 found 0 Watch Video & 0 Like tasks (badge=' +
+        (scanResp.badgeCount !== null && scanResp.badgeCount !== undefined ? scanResp.badgeCount : 'n/a') +
+        '). Clearing cache & hard-reloading to verify...',
+      'info'
+    );
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(mainTabId, 4000);
+    await sleep(250);
+    await waitForAvisoRowsReady(mainTabId, 'youtube', 2000);
+
+    const beforeTabsRetry = await snapshotTabIds();
+    const scanResp2 = await sendAvisoCommand(mainTabId, { type: 'SCAN_OR_START_YT', watchOnly: Boolean(watchOnly) });
+    if (scanResp2 && scanResp2.balance) runtimeState.balance = scanResp2.balance;
+    if (scanResp2 && scanResp2.redirected) {
+      await waitForTabComplete(mainTabId, 6000);
+      await waitForAvisoRowsReady(mainTabId, 'youtube', 6000);
+      return 'RETRY';
+    }
+    if (scanResp2 && scanResp2.action === 'CONFIRMED_ORPHAN') {
+      runtimeState.ytCount += 1;
+      await addLog('Confirmed pending orphan YouTube task on verify scan.', 'ok');
+      await sleep(1500);
+      await clearAvisoCacheOnly();
+      await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+      await waitForTabComplete(mainTabId, 10000);
+      await persistRuntime();
+      broadcastStatus();
+      return scanResp2.orphanKind === 'like' ? 'DONE_LIKE' : 'DONE_ONE';
+    }
+    if (scanResp2 && scanResp2.action === 'REFUSED_STUCK') {
+      await sleep(800);
+      await clearAvisoCacheOnly();
+      await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+      await waitForTabComplete(mainTabId, 8000);
+      return 'RETRY';
+    }
+    if (scanResp2 && (scanResp2.action === 'STARTED_WATCH' || scanResp2.action === 'STARTED_LIKE')) {
+      scanResp = scanResp2;
+      beforeTabsRetry.forEach(function (id) {
+        if (!beforeTabs.has(id)) beforeTabs.add(id);
+      });
+    } else {
+      return 'SWITCH_TO_SURFING';
+    }
+  }
+
+  if (scanResp.action === 'STARTED_LIKE') {
+    return await executeYouTubeLikeTask(mainTabId, beforeTabs, scanResp);
+  }
+
+  if (scanResp.action === 'STARTED_WATCH') {
+    const tariffSec = Number(scanResp.tariffSeconds) || 15;
+    let targetSec = tariffSec + 3;
+    await addLog(
+      '[YT] Found & clicked video task: "' + (scanResp.title || 'Video') + '" (' + tariffSec + 's)',
+      'info'
+    );
+
+    let viewerTabId = await detectNewOpenedTab(beforeTabs, mainTabId, scanResp.verifiedInline ? 4500 : 1200);
+    if (!viewerTabId) {
+      const beforeMainStart = await snapshotTabIds();
+      const mainStartRes = await clickWatchIntermediateStartButton(mainTabId);
+      if (mainStartRes && mainStartRes.clicked) {
+        if (mainStartRes.requiredSeconds > 0 && mainStartRes.requiredSeconds + 3 > targetSec) {
+          targetSec = mainStartRes.requiredSeconds + 3;
+        }
+        await addLog(
+          '[YT] Clicked "' +
+            (mainStartRes.label || 'Start Watching') +
+            '" on main tab' +
+            (mainStartRes.requiredSeconds > 0 ? ' (read duration: ' + mainStartRes.requiredSeconds + 's)' : '') +
+            '.',
+          'info'
+        );
+        viewerTabId = await detectNewOpenedTab(beforeMainStart, mainTabId, 4500);
+      }
+    }
+    if (!viewerTabId && !scanResp.verifiedInline) {
+      const beforeTabs2 = await snapshotTabIds();
+      await sendAvisoCommand(mainTabId, { type: 'FALLBACK_CLICK_LINK' });
+      viewerTabId = await detectNewOpenedTab(beforeTabs2, mainTabId, 4500);
+    }
+
+    // Single-tab navigation fallback if no new tab was spawned
+    if (!viewerTabId) {
+      try {
+        const curTab = await chrome.tabs.get(mainTabId);
+        if (curTab && curTab.url && /youtube\.com|youtu\.be/i.test(curTab.url)) {
+          viewerTabId = mainTabId;
+        }
+      } catch (_e) {}
+    }
+
+    if (!viewerTabId) {
+      await addLog('[YT] Video tab did not open; re-checking Aviso page...', 'warn');
+      await sleep(800);
+      return 'RETRY';
+    }
+
+    runtimeState.ytTargetSec = targetSec;
+    runtimeState.ytWatchedSec = 0;
+    runtimeState.ytLastVideoTime = -1;
+    runtimeState.ytPlaybackState = 'WAITING';
+    runtimeState.activeTaskLabel = 'Watch: ' + (scanResp.title || 'Video') + ' (' + targetSec + 's)';
+    runtimeState.ytViewerTabId = viewerTabId !== mainTabId ? viewerTabId : null;
+    runtimeState.lastHeartbeatMs = Date.now();
+    await persistRuntime();
+    broadcastStatus();
+
+    await pinTabAlive(viewerTabId);
+    await pinTabAlive(mainTabId);
+
+    // Keep ytMainTabId genuinely hidden in background (NO visibility spoof on aviso.bz!)
+    // and activate the window.open'd ytViewerTabId (with visibility spoof on youtube.com only)
+    if (viewerTabId !== mainTabId) {
+      await chrome.tabs.update(viewerTabId, { active: true }).catch(function () {});
+      const loadRes = await waitForYouTubeViewerLoaded(viewerTabId, 15000);
+      if (loadRes && loadRes.requiredSeconds > 0 && loadRes.requiredSeconds + 3 > targetSec) {
+        targetSec = loadRes.requiredSeconds + 3;
+        runtimeState.ytTargetSec = targetSec;
+        runtimeState.activeTaskLabel = 'Watch: ' + (scanResp.title || 'Video') + ' (' + targetSec + 's)';
+        await persistRuntime();
+        broadcastStatus();
+      }
+      if (loadRes && loadRes.viewerTabId && loadRes.viewerTabId !== viewerTabId) {
+        viewerTabId = loadRes.viewerTabId;
+        runtimeState.ytViewerTabId = viewerTabId !== mainTabId ? viewerTabId : null;
+        await pinTabAlive(viewerTabId);
+        await persistRuntime();
+      }
+      await waitForTabComplete(viewerTabId, 8000);
+      await injectVisibilityShield(viewerTabId);
+    } else {
+      const loadRes = await waitForYouTubeViewerLoaded(viewerTabId, 15000);
+      if (loadRes && loadRes.requiredSeconds > 0 && loadRes.requiredSeconds + 3 > targetSec) {
+        targetSec = loadRes.requiredSeconds + 3;
+        runtimeState.ytTargetSec = targetSec;
+        runtimeState.activeTaskLabel = 'Watch: ' + (scanResp.title || 'Video') + ' (' + targetSec + 's)';
+        await persistRuntime();
+        broadcastStatus();
+      }
+      if (loadRes && loadRes.viewerTabId && loadRes.viewerTabId !== viewerTabId) {
+        viewerTabId = loadRes.viewerTabId;
+        runtimeState.ytViewerTabId = viewerTabId !== mainTabId ? viewerTabId : null;
+        await pinTabAlive(viewerTabId);
+        await persistRuntime();
+      }
+      await injectVisibilityShield(viewerTabId);
+    }
+
+    // 500ms Direct background script injection loop for playback-gated countdown & floating pill
+    let lastVideoTime = -1;
+    let lastProgressAtMs = Date.now();
+    let lastPlayRecoveryAtMs = 0;
+    let lastMainWakeAtMs = 0;
+    let hardWatchDeadline = Date.now() + Math.max(targetSec * 5000, 110000);
+
+    while (
+      runtimeState.running &&
+      settingsState.ytEnabled &&
+      runtimeState.ytWatchedSec < targetSec &&
+      Date.now() < hardWatchDeadline
+    ) {
+      if (runtimeState.captchaPaused) {
+        await sleep(500);
+        continue;
+      }
+
+      runtimeState.lastHeartbeatMs = Date.now();
+      if (viewerTabId !== mainTabId && Date.now() - lastMainWakeAtMs >= 2000) {
+        lastMainWakeAtMs = Date.now();
+        wakeBackgroundMainTab(mainTabId);
+      }
+
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: viewerTabId, allFrames: false },
+          func: function () {
+            function isVis(el) {
+              if (!el || !el.getBoundingClientRect) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 1 || r.height <= 1) return false;
+              const s = window.getComputedStyle(el);
+              return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+            }
+
+            function dispatchTap(el) {
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              const cx = r.left + r.width / 2;
+              const cy = r.top + r.height / 2;
+              ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (evName) {
+                try {
+                  const Ctor = evName.indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+                  el.dispatchEvent(
+                    new Ctor(evName, { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 })
+                  );
+                } catch (_e) {
+                  if (evName === 'click' && typeof el.click === 'function') el.click();
+                }
+              });
+              return true;
+            }
+
+            // Ad check & skipper
+            const adShowing = Boolean(
+              document.querySelector(
+                '.html5-video-player.ad-showing, .html5-video-player.ad-interrupting, .ytp-ad-player-overlay, .ytp-ad-preview-container'
+              )
+            );
+            if (adShowing) {
+              const skipSelectors = [
+                '.ytp-skip-ad-button',
+                '.ytp-ad-skip-button',
+                '.ytp-ad-skip-button-modern',
+                '.ytp-ad-skip-button-container button',
+                'button[id^="skip-button"]',
+                '[class*="skip-ad"]',
+              ];
+              for (let s = 0; s < skipSelectors.length; s += 1) {
+                const btn = document.querySelector(skipSelectors[s]);
+                if (btn && isVis(btn)) {
+                  dispatchTap(btn);
+                  break;
+                }
+              }
+              const allB = document.querySelectorAll('button, div[role="button"]');
+              for (let b = 0; b < allB.length; b += 1) {
+                const txt = (allB[b].innerText || '').trim();
+                if (/^(skip|skip ad|skip ads|пропустить|пропустить рекламу|skip\s*▶)$/i.test(txt) && isVis(allB[b])) {
+                  dispatchTap(allB[b]);
+                  break;
+                }
+              }
+              const v = document.querySelector('video');
+              if (v) {
+                v.muted = true;
+                if (v.paused) v.play().catch(function () {});
+              }
+              return { status: 'AD', currentTime: v ? v.currentTime : 0, href: window.location.href };
+            }
+
+            const video = document.querySelector('video');
+            if (video) {
+              video.muted = true;
+            }
+            const ct = video && typeof video.currentTime === 'number' ? video.currentTime : 0;
+            const paused = !video || video.paused || video.ended || video.readyState < 2;
+
+            return {
+              status: paused ? 'PAUSED' : 'PLAYING',
+              currentTime: ct,
+              paused: paused,
+              href: window.location.href,
+            };
+          },
+        });
+
+        const tickRes = results && results[0] && results[0].result;
+        if (tickRes) {
+          const onYouTubeHost = /youtube\.com|youtu\.be/i.test(tickRes.href || '');
+          const nowMs = Date.now();
+
+          if (!onYouTubeHost) {
+            runtimeState.ytPlaybackState = 'WAITING';
+            const interBefore = await snapshotTabIds();
+            const interRes = await clickWatchIntermediateStartButton(viewerTabId);
+            if (interRes && interRes.clicked) {
+              if (interRes.requiredSeconds > 0 && interRes.requiredSeconds + 3 > targetSec) {
+                targetSec = interRes.requiredSeconds + 3;
+                runtimeState.ytTargetSec = targetSec;
+                runtimeState.activeTaskLabel = 'Watch: ' + (scanResp.title || 'Video') + ' (' + targetSec + 's)';
+                hardWatchDeadline = Date.now() + Math.max(targetSec * 5000, 110000);
+              }
+              const nextTabId = await detectNewOpenedTab(interBefore, viewerTabId, 1500);
+              if (nextTabId && nextTabId !== viewerTabId) {
+                const oldInter = viewerTabId;
+                viewerTabId = nextTabId;
+                runtimeState.ytViewerTabId = viewerTabId !== mainTabId ? viewerTabId : null;
+                await safeRemoveTab(oldInter);
+                await pinTabAlive(viewerTabId);
+                await chrome.tabs.update(viewerTabId, { active: true }).catch(function () {});
+                await injectVisibilityShield(viewerTabId);
+              }
+            }
+            broadcastStatus();
+          } else if (tickRes.status === 'AD') {
+            runtimeState.ytPlaybackState = 'AD';
+            lastProgressAtMs = nowMs;
+            updateFloatingCountdownPill(viewerTabId, {
+              status: 'AD',
+              label: 'SKIPPING AD',
+              elapsedSec: runtimeState.ytWatchedSec,
+              targetSec: targetSec,
+              remainingSec: Math.max(0, targetSec - runtimeState.ytWatchedSec),
+            });
+            broadcastStatus();
+          } else if (tickRes.status === 'PAUSED') {
+            runtimeState.ytPlaybackState = 'PAUSED';
+            try {
+              chrome.storage.local.set({
+                [STORAGE_KEYS.LIVE_COUNTDOWN]: {
+                  status: 'PAUSED',
+                  playedSeconds: runtimeState.ytWatchedSec,
+                  targetSeconds: targetSec,
+                  remainingSeconds: Math.max(0, targetSec - runtimeState.ytWatchedSec),
+                  taskTitle: scanResp.title || 'Video',
+                  updatedAt: nowMs,
+                },
+              });
+            } catch (_e) {}
+            updateFloatingCountdownPill(viewerTabId, {
+              status: 'PAUSED',
+              label: 'PAUSED \u2022 CLICKING PLAY',
+              elapsedSec: runtimeState.ytWatchedSec,
+              targetSec: targetSec,
+              remainingSec: Math.max(0, targetSec - runtimeState.ytWatchedSec),
+            });
+            if (nowMs - lastPlayRecoveryAtMs >= 400) {
+              lastPlayRecoveryAtMs = nowMs;
+              await forcePlayYouTubeMainWorld(viewerTabId);
+            }
+            broadcastStatus();
+          } else {
+            const curTime = Number(tickRes.currentTime) || 0;
+            const advanced =
+              curTime > 0 && (lastVideoTime < 0 || curTime > lastVideoTime + 0.02);
+
+            if (advanced) {
+              runtimeState.ytPlaybackState = 'PLAYING';
+              const delta = lastVideoTime < 0 ? 0.5 : Math.min(curTime - lastVideoTime, 1.2);
+              runtimeState.ytWatchedSec = Math.min(
+                targetSec,
+                Number((runtimeState.ytWatchedSec + delta).toFixed(2))
+              );
+              lastVideoTime = curTime;
+              lastProgressAtMs = nowMs;
+            } else if (nowMs - lastProgressAtMs >= 3000) {
+              runtimeState.ytPlaybackState = 'PAUSED';
+              updateFloatingCountdownPill(viewerTabId, {
+                status: 'PAUSED',
+                label: 'PAUSED \u2022 CLICKING PLAY',
+                elapsedSec: runtimeState.ytWatchedSec,
+                targetSec: targetSec,
+                remainingSec: Math.max(0, targetSec - runtimeState.ytWatchedSec),
+              });
+              if (nowMs - lastPlayRecoveryAtMs >= 400) {
+                lastPlayRecoveryAtMs = nowMs;
+                await forcePlayYouTubeMainWorld(viewerTabId);
+              }
+              try {
+                chrome.storage.local.set({
+                  [STORAGE_KEYS.LIVE_COUNTDOWN]: {
+                    status: 'PAUSED',
+                    playedSeconds: runtimeState.ytWatchedSec,
+                    targetSeconds: targetSec,
+                    remainingSeconds: Math.max(0, targetSec - runtimeState.ytWatchedSec),
+                    taskTitle: scanResp.title || 'Video',
+                    updatedAt: nowMs,
+                  },
+                });
+              } catch (_e) {}
+              await persistRuntime();
+              broadcastStatus();
+              await sleep(500);
+              continue;
+            } else {
+              runtimeState.ytPlaybackState = 'WAITING';
+            }
+
+            const remSec = Math.max(0, targetSec - runtimeState.ytWatchedSec);
+            const badgeText = Math.ceil(remSec) + 's';
+            try {
+              chrome.action.setBadgeText({ text: badgeText });
+              chrome.action.setBadgeBackgroundColor({ color: '#7c3aed' });
+            } catch (_e) {}
+
+            try {
+              chrome.storage.local.set({
+                [STORAGE_KEYS.LIVE_COUNTDOWN]: {
+                  status: runtimeState.ytPlaybackState === 'PLAYING' ? 'PLAYING' : 'WAITING',
+                  playedSeconds: runtimeState.ytWatchedSec,
+                  targetSeconds: targetSec,
+                  remainingSeconds: remSec,
+                  taskTitle: scanResp.title || 'Video',
+                  updatedAt: nowMs,
+                },
+              });
+            } catch (_e) {}
+
+            updateFloatingCountdownPill(viewerTabId, {
+              status: runtimeState.ytPlaybackState === 'PLAYING' ? 'WATCHING' : 'WAITING',
+              label: runtimeState.ytPlaybackState === 'PLAYING' ? 'WATCHING' : 'BUFFERING',
+              elapsedSec: runtimeState.ytWatchedSec,
+              targetSec: targetSec,
+              remainingSec: remSec,
+            });
+            broadcastStatus();
+          }
+        }
+      } catch (_tickErr) {}
+
+      await persistRuntime();
+      await sleep(500);
+    }
+
+    try {
+      chrome.action.setBadgeText({ text: '' });
+      chrome.storage.local.remove(STORAGE_KEYS.LIVE_COUNTDOWN).catch(function () {});
+    } catch (_e) {}
+
+    if (!runtimeState.running || !settingsState.ytEnabled) {
+      if (viewerTabId !== mainTabId) await safeRemoveTab(viewerTabId);
+      runtimeState.ytViewerTabId = null;
+      await persistRuntime();
+      return 'STOPPED';
+    }
+
+    // FIX A: DO NOT switch to ytMainTabId before "Confirm viewing" actually exists!
+    runtimeState.ytPlaybackState = 'CONFIRMING';
+    await persistRuntime();
+    broadcastStatus();
+
+    let readyToSwitch = false;
+    let alreadyDone = false;
+
+    if (viewerTabId === mainTabId) {
+      for (let b = 0; b < 3; b += 1) {
+        try {
+          const curM = await chrome.tabs.get(mainTabId);
+          if (curM && curM.url && curM.url.indexOf('aviso.bz/tasks-youtube') !== -1) break;
+          await chrome.tabs.goBack(mainTabId);
+          await waitForTabComplete(mainTabId, 6000);
+        } catch (_e) {
+          break;
+        }
+      }
+      readyToSwitch = true;
+    } else {
+      const hardPreSwitchCap = Date.now() + 75000;
+      let preSwitchDeadline = Date.now() + 20000;
+      let lastPrePlayAt = 0;
+      while (
+        runtimeState.running &&
+        settingsState.ytEnabled &&
+        Date.now() < preSwitchDeadline &&
+        Date.now() < hardPreSwitchCap
+      ) {
+        runtimeState.lastHeartbeatMs = Date.now();
+        updateFloatingCountdownPill(viewerTabId, {
+          status: 'CONFIRMING',
+          label: 'CHECKING CONFIRM',
+          elapsedSec: targetSec,
+          targetSec: targetSec,
+          remainingSec: 0,
+          counterText: 'Unlocking Confirm...',
+        });
+        if (Date.now() - lastPrePlayAt >= 1500) {
+          lastPrePlayAt = Date.now();
+          await forcePlayYouTubeMainWorld(viewerTabId);
+          wakeBackgroundMainTab(mainTabId);
+        }
+        const bgCheck = await checkMainTabConfirmState(mainTabId);
+        if (bgCheck.confirmButtonReady) {
+          readyToSwitch = true;
+          break;
+        }
+        if (bgCheck.alreadyCompleted) {
+          readyToSwitch = true;
+          alreadyDone = true;
+          break;
+        }
+        if (typeof bgCheck.remainingSec === 'number' && bgCheck.remainingSec > 0 && bgCheck.remainingSec <= 120) {
+          preSwitchDeadline = Math.max(
+            preSwitchDeadline,
+            Date.now() + Math.min((bgCheck.remainingSec + 10) * 1000, 65000)
+          );
+        }
+        await persistRuntime();
+        await sleep(500);
+      }
+    }
+
+    // Close viewer tab first (once watch + confirm unlock finished) & reliably return to ytMainTabId
+    let activeMainTabId = await returnToAvisoMainTab(
+      mainTabId,
+      viewerTabId !== mainTabId ? viewerTabId : null,
+      'tasks-youtube'
+    );
+    runtimeState.ytMainTabId = activeMainTabId;
+    runtimeState.ytViewerTabId = null;
+    await sleep(200);
+
+    let confirmed = alreadyDone;
+    if (!confirmed) {
+      const confirmDeadline = Date.now() + (readyToSwitch ? 6500 : 3500);
+      while (runtimeState.running && settingsState.ytEnabled && Date.now() < confirmDeadline) {
+        const cRes = await sendAvisoCommand(activeMainTabId, { type: 'TRY_CLICK_CONFIRM_ONCE' });
+        if (cRes && cRes.clicked) {
+          confirmed = true;
+          if (cRes.balance) runtimeState.balance = cRes.balance;
+          break;
+        }
+        const directRes = await directClickConfirmOnTab(activeMainTabId, false);
+        if (directRes && directRes.clicked) {
+          confirmed = true;
+          break;
+        }
+        await sleep(250);
+      }
+    }
+
+    if (!readyToSwitch && !confirmed && viewerTabId !== mainTabId) {
+      await addLog('[YT] Confirm viewing unavailable after returning to Aviso — refusing stuck task & hard reloading.', 'warn');
+      await sendAvisoCommand(activeMainTabId, { type: 'REFUSE_ACTIVE_TASK' });
+      await sleep(800);
+      runtimeState.ytPlaybackState = 'IDLE';
+      await clearAvisoCacheOnly();
+      await chrome.tabs.reload(activeMainTabId, { bypassCache: true }).catch(function () {});
+      await waitForTabComplete(activeMainTabId, 10000);
+      await waitForAvisoRowsReady(activeMainTabId, 'youtube', 6000);
+      await persistRuntime();
+      broadcastStatus();
+      return 'RETRY';
+    }
+
+    await sleep(2500); // Wait 2.5s for green completion notice ("Задача выполнена") & balance update
+    try {
+      const checkRes = await sendAvisoCommand(activeMainTabId, { type: 'CHECK_CONFIRM_COMPLETION' });
+      if (checkRes && checkRes.balance) {
+        runtimeState.balance = checkRes.balance;
+      }
+    } catch (_e) {}
+
+    runtimeState.ytViewerTabId = null;
+    runtimeState.ytPlaybackState = 'IDLE';
+
+    if (confirmed) {
+      runtimeState.ytCount += 1;
+      await addLog('Watch Video confirmed! Total YT: ' + runtimeState.ytCount, 'ok');
+    } else {
+      await addLog('Confirm button missing on focused tab; refreshing Aviso cleanly.', 'warn');
+    }
+
+    // MANDATORY POST-CONFIRM CACHE CLEAR + HARD REFRESH ONCE before next task
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(activeMainTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(activeMainTabId, 10000);
+    await waitForAvisoRowsReady(activeMainTabId, 'youtube', 6000);
+    runtimeState.lastHeartbeatMs = Date.now();
+    await persistRuntime();
+    broadcastStatus();
+    return 'DONE_ONE';
+  }
+
+  return 'RETRY';
+}
+
+async function checkYouTubeHasVideoTasks() {
+  try {
+    const mainTabId = await getOrOpenMainTab(runtimeState.ytMainTabId, CFG.AVISO_YOUTUBE_URL);
+    runtimeState.ytMainTabId = mainTabId;
+    await pinTabAlive(mainTabId);
+    await chrome.tabs.update(mainTabId, { active: true }).catch(function () {});
+    await waitForAvisoRowsReady(mainTabId, 'youtube', 6000);
+    const res = await sendAvisoCommand(mainTabId, { type: 'SCAN_OR_START_YT', scanOnly: true });
+    if (res && res.redirected) {
+      await waitForTabComplete(mainTabId, 6000);
+      await waitForAvisoRowsReady(mainTabId, 'youtube', 6000);
+      const resAfterRedirect = await sendAvisoCommand(mainTabId, { type: 'SCAN_OR_START_YT', scanOnly: true });
+      const totalAfterRedirect =
+        Number((resAfterRedirect && resAfterRedirect.watchCount) || 0) +
+        Number((resAfterRedirect && resAfterRedirect.likeCount) || 0);
+      if (totalAfterRedirect > 0) {
+        return totalAfterRedirect;
+      }
+    } else if (res) {
+      const total1 = Number(res.watchCount || 0) + Number(res.likeCount || 0);
+      if (total1 > 0) return total1;
+    }
+
+    // Fast double-check: cache clear + bypassCache reload + 250ms + 2nd scan before concluding 0
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(mainTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(mainTabId, 4000);
+    await sleep(250);
+    await waitForAvisoRowsReady(mainTabId, 'youtube', 2000);
+    const res2 = await sendAvisoCommand(mainTabId, { type: 'SCAN_OR_START_YT', scanOnly: true });
+    return Number((res2 && res2.watchCount) || 0) + Number((res2 && res2.likeCount) || 0);
+  } catch (_e) {
+    return 0;
+  }
+}
+
+async function executeOneSurfingStep() {
+  if (runtimeState.surfViewerTabId) {
+    await safeRemoveTab(runtimeState.surfViewerTabId);
+    runtimeState.surfViewerTabId = null;
+    await persistRuntime();
+  }
+
+  const surfTabId = await getOrOpenMainTab(runtimeState.surfMainTabId, CFG.AVISO_SURF_URL);
+  runtimeState.surfMainTabId = surfTabId;
+  runtimeState.currentMode = 'surfing';
+  await pinTabAlive(surfTabId);
+  await chrome.tabs.update(surfTabId, { active: true }).catch(function () {});
+  await waitForAvisoRowsReady(surfTabId, 'surfing', 6000);
+  activateSilentKeepAliveAudio().catch(function () {});
+
+  const beforeTabs = await snapshotTabIds();
+  const scanResp = await sendAvisoCommand(surfTabId, { type: 'SCAN_OR_START_SURF' });
+
+  if (!scanResp) {
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(surfTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(surfTabId, 8000);
+    await sleep(600);
+    return 'RETRY';
+  }
+
+  if (scanResp.balance) runtimeState.balance = scanResp.balance;
+
+  if (scanResp.redirected) {
+    await waitForTabComplete(surfTabId, 4000);
+    await waitForAvisoRowsReady(surfTabId, 'surfing', 4000);
+    return 'RETRY';
+  }
+
+  if (scanResp.action === 'CONFIRMED_ORPHAN') {
+    runtimeState.surfCount += 1;
+    await addLog('Confirmed pending Surfing task.', 'ok');
+    await sleep(1800);
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(surfTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(surfTabId, 8000);
+    await persistRuntime();
+    broadcastStatus();
+    return 'DONE_ONE';
+  }
+
+  if (scanResp.action === 'REFUSED_STUCK') {
+    await addLog('[SURF] Refused stuck incomplete task.', 'warn');
+    await sleep(800);
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(surfTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(surfTabId, 8000);
+    return 'RETRY';
+  }
+
+  if (scanResp.action === 'NONE_AVAILABLE') {
+    return 'NONE_AVAILABLE';
+  }
+
+  if (scanResp.action === 'STARTED_SURF') {
+    const surfSeconds = Number(scanResp.tariffSeconds) || 15;
+    const waitTotalSec = surfSeconds + 4;
+    await addLog(
+      '[SURF] Found & clicked site: "' + (scanResp.title || 'Website') + '" (' + surfSeconds + 's + 4s)',
+      'info'
+    );
+
+    let viewTabId = await detectNewOpenedTab(beforeTabs, surfTabId, scanResp.verifiedInline ? 4500 : 1200);
+    let fbVerified = false;
+    if (!viewTabId && !scanResp.verifiedInline) {
+      const beforeTabs2 = await snapshotTabIds();
+      const fbRes = await sendAvisoCommand(surfTabId, { type: 'FALLBACK_CLICK_LINK' });
+      fbVerified = Boolean(fbRes && fbRes.verifiedInline);
+      viewTabId = await detectNewOpenedTab(beforeTabs2, surfTabId, 4500);
+    }
+
+    if (!viewTabId && !scanResp.verifiedInline && !fbVerified) {
+      await addLog('[SURF] Site tab did not open; re-checking Surfing list...', 'warn');
+      await sleep(800);
+      return 'RETRY';
+    }
+
+    runtimeState.surfTargetSec = waitTotalSec;
+    runtimeState.surfRemainingSec = waitTotalSec;
+    runtimeState.surfStatusLabel = 'Surfing: ' + (scanResp.title || 'Website');
+    runtimeState.activeTaskLabel = 'Surf: ' + (scanResp.title || 'Website') + ' (' + waitTotalSec + 's)';
+    runtimeState.surfViewerTabId = viewTabId;
+    await persistRuntime();
+    broadcastStatus();
+
+    if (viewTabId) {
+      await pinTabAlive(viewTabId);
+      await injectVisibilityShield(viewTabId);
+    }
+
+    for (let rem = waitTotalSec; rem > 0; rem -= 1) {
+      if (!runtimeState.running || !settingsState.surfEnabled) break;
+      while (runtimeState.captchaPaused && runtimeState.running) {
+        await sleep(500);
+      }
+      runtimeState.surfRemainingSec = rem;
+      runtimeState.lastHeartbeatMs = Date.now();
+      if (rem % 2 === 0) {
+        wakeBackgroundMainTab(surfTabId);
+        await persistRuntime();
+      }
+      const elapsedSurf = Math.max(0, waitTotalSec - rem);
+      try {
+        chrome.action.setBadgeText({ text: rem + 's' });
+        chrome.action.setBadgeBackgroundColor({ color: '#7c3aed' });
+      } catch (_e) {}
+      if (viewTabId) {
+        updateFloatingCountdownPill(viewTabId, {
+          status: 'SURFING',
+          label: 'SURFING',
+          elapsedSec: elapsedSurf,
+          targetSec: waitTotalSec,
+          remainingSec: rem,
+        });
+      }
+      broadcastStatus();
+      await sleep(1000);
+    }
+    runtimeState.surfRemainingSec = 0;
+    try {
+      chrome.action.setBadgeText({ text: '' });
+    } catch (_e) {}
+
+    if (!runtimeState.running || !settingsState.surfEnabled) {
+      await safeRemoveTab(viewTabId);
+      runtimeState.surfViewerTabId = null;
+      await persistRuntime();
+      return 'STOPPED';
+    }
+
+    const activeSurfTabId = await returnToAvisoMainTab(surfTabId, viewTabId, 'tasks-surf');
+    runtimeState.surfMainTabId = activeSurfTabId;
+    runtimeState.surfViewerTabId = null;
+    await sleep(200);
+
+    let confirmed = false;
+    const cDeadline = Date.now() + 12000;
+    while (runtimeState.running && settingsState.surfEnabled && Date.now() < cDeadline) {
+      const cRes = await sendAvisoCommand(activeSurfTabId, { type: 'TRY_CLICK_CONFIRM_ONCE' });
+      if (cRes && cRes.clicked) {
+        confirmed = true;
+        if (cRes.balance) runtimeState.balance = cRes.balance;
+        break;
+      }
+      const directSurfRes = await directClickConfirmOnTab(activeSurfTabId, false);
+      if (directSurfRes && directSurfRes.clicked) {
+        confirmed = true;
+        break;
+      }
+      await sleep(250);
+    }
+
+    await sleep(2500);
+    if (confirmed) {
+      runtimeState.surfCount += 1;
+      await addLog('Surfing confirmed! Total Surf: ' + runtimeState.surfCount, 'ok');
+    } else {
+      await addLog('Surfing confirm timeout; refreshing Surfing tab cleanly.', 'warn');
+    }
+    await clearAvisoCacheOnly();
+    await chrome.tabs.reload(activeSurfTabId, { bypassCache: true }).catch(function () {});
+    await waitForTabComplete(activeSurfTabId, 8000);
+    runtimeState.surfStatusLabel = 'Idle';
+    runtimeState.lastHeartbeatMs = Date.now();
+    await persistRuntime();
+    broadcastStatus();
+    return 'DONE_ONE';
+  }
+
+  return 'RETRY';
+}
+
+async function runAutomationLoop() {
+  if (automationLoopActive) return;
+  automationLoopActive = true;
+  startKeepAliveLoop();
+  let mode = runtimeState.currentMode || (settingsState.ytEnabled ? 'youtube' : 'surfing');
+  if (mode === 'youtube' && !settingsState.ytEnabled) mode = 'surfing';
+  if (mode === 'surfing' && !settingsState.surfEnabled) mode = 'youtube';
+  runtimeState.currentMode = mode;
+  runtimeState.lastHeartbeatMs = Date.now();
+  await persistRuntime();
+
+  let likeStreak = 0;
+  let surfSinceYtCheck = 0;
+  let lastYtCheckAtMs = Date.now();
+  let emptySearchActive = false;
+  let emptySearchCycle = 0;
+  await addLog('Sequential Automation active (Mode: ' + mode.toUpperCase() + '; Priority: YouTube Watch -> Like -> Surfing).', 'ok');
+
+  try {
+    while (runtimeState.running && (settingsState.ytEnabled || settingsState.surfEnabled)) {
+      runtimeState.lastHeartbeatMs = Date.now();
+      await persistRuntime();
+
       if (runtimeState.captchaPaused) {
         runtimeState.ytPlaybackState = 'IDLE';
+        runtimeState.surfStatusLabel = 'Paused (Captcha)';
         await sleep(800);
         continue;
       }
@@ -1862,321 +4162,184 @@ async function runYouTubeLoop() {
         break;
       }
 
-      // Close any leftover viewer tab cleanly before starting next task (Single-Video Isolation)
-      if (runtimeState.ytViewerTabId) {
-        await safeRemoveTab(runtimeState.ytViewerTabId);
-        runtimeState.ytViewerTabId = null;
-      }
-
-      const mainTabId = await getOrOpenMainTab(runtimeState.ytMainTabId, CFG.AVISO_YOUTUBE_URL);
-      runtimeState.ytMainTabId = mainTabId;
-      await chrome.tabs.update(mainTabId, { active: true }).catch(function () {});
-      await waitForTabComplete(mainTabId, 6000);
-      await injectVisibilityShield(mainTabId);
-      await sleep(300);
-
-      // Periodic Watch Video priority re-check every 5 Likes
-      const allowLikeNow = runtimeState.likeStreak < 5;
-      const scanResp = await sendTabMessageSafe(mainTabId, {
-        type: 'SCAN_OR_START_YT',
-        allowLike: allowLikeNow,
-      });
-
-      if (!scanResp) {
-        await chrome.tabs.reload(mainTabId).catch(function () {});
-        await waitForTabComplete(mainTabId, 8000);
-        await sleep(800);
-        continue;
-      }
-
-      if (scanResp.balance) {
-        runtimeState.balance = scanResp.balance;
-      }
-
-      if (scanResp.redirected) {
-        await waitForTabComplete(mainTabId, 6000);
-        await sleep(500);
-        continue;
-      }
-
-      if (scanResp.action === 'CONFIRMED_ORPHAN') {
-        await addLog('Confirmed pending orphan YouTube task.', 'ok');
-        runtimeState.ytCount += 1;
-        await sleep(1800);
-        await persistRuntime();
-        broadcastStatus();
-        continue;
-      }
-
-      if (scanResp.action === 'NONE_AVAILABLE') {
-        if (runtimeState.likeStreak >= 5 && scanResp.likeCount > 0 && scanResp.watchCount === 0) {
-          runtimeState.likeStreak = 0;
-          continue;
-        }
-        await addLog('No YouTube Watch/Like tasks available. Waiting 45s before reload...', 'warn');
-        runtimeState.ytPlaybackState = 'IDLE';
-        runtimeState.activeTaskLabel = 'YT Cooldown (45s)';
-        await persistRuntime();
-        broadcastStatus();
-        for (let s = 0; s < 45 && runtimeState.running && settingsState.ytEnabled; s += 1) {
-          if (runtimeState.captchaPaused) break;
-          await sleep(1000);
-        }
-        if (runtimeState.running && settingsState.ytEnabled && !runtimeState.captchaPaused) {
-          await chrome.tabs.update(mainTabId, { url: CFG.AVISO_YOUTUBE_URL }).catch(function () {});
-          await waitForTabComplete(mainTabId, 8000);
-        }
-        continue;
-      }
-
-      if (scanResp.action === 'STARTED_WATCH') {
-        runtimeState.likeStreak = 0;
-        const targetSec = (Number(scanResp.tariffSeconds) || 15) + 3;
-        runtimeState.ytTargetSec = targetSec;
-        runtimeState.ytWatchedSec = 0;
-        runtimeState.ytLastVideoTime = -1;
-        runtimeState.ytPlaybackState = 'WAITING';
-        runtimeState.activeTaskLabel = 'Watch: ' + (scanResp.title || 'Video') + ' (' + targetSec + 's)';
-        await addLog('Started Watch Video (' + scanResp.tariffSeconds + 's + 3s buffer)', 'info');
-        await persistRuntime();
-        broadcastStatus();
-
-        const viewerTabId = await waitForOpenedTab(mainTabId, /youtube\.com|youtu\.be|aviso\.bz/i, 5000);
-        if (!viewerTabId) {
-          await addLog('Video tab did not open; checking Aviso state...', 'warn');
-          await sleep(1200);
-          continue;
-        }
-
-        runtimeState.ytViewerTabId = viewerTabId;
-        await chrome.tabs.update(viewerTabId, { active: true }).catch(function () {});
-        await waitForTabComplete(viewerTabId, 8000);
-        await injectVisibilityShield(mainTabId);
-        await injectVisibilityShield(viewerTabId);
-
-        // Wait until real playback timer reaches targetSec
-        const hardWatchDeadline = Date.now() + Math.max(targetSec * 4000, 90000);
-        while (
-          runtimeState.running &&
-          settingsState.ytEnabled &&
-          runtimeState.ytWatchedSec < targetSec &&
-          Date.now() < hardWatchDeadline
-        ) {
-          if (runtimeState.captchaPaused) {
-            await sleep(500);
+      try {
+        if (mode === 'youtube') {
+          if (!settingsState.ytEnabled) {
+            mode = 'surfing';
+            runtimeState.currentMode = mode;
+            await persistRuntime();
             continue;
           }
-          await sleep(300);
+          if (likeStreak >= 5) {
+            likeStreak = 0;
+            await addLog('[AUTO] Completed 5 Like tasks -> Checking for new Watch Video tasks...', 'info');
+            if (runtimeState.ytMainTabId) {
+              await clearAvisoCacheOnly();
+              await chrome.tabs.reload(runtimeState.ytMainTabId, { bypassCache: true }).catch(function () {});
+              await waitForTabComplete(runtimeState.ytMainTabId, 4000);
+            }
+          }
+          const ytOutcome = await executeOneYouTubeStep(false, emptySearchActive);
+          if (ytOutcome === 'DONE_LIKE') {
+            likeStreak += 1;
+            emptySearchActive = false;
+            emptySearchCycle = 0;
+          } else if (ytOutcome === 'DONE_ONE') {
+            likeStreak = 0;
+            emptySearchActive = false;
+            emptySearchCycle = 0;
+          }
+          if (ytOutcome === 'SWITCH_TO_SURFING') {
+            if (settingsState.surfEnabled) {
+              if (!emptySearchActive) {
+                await addLog('[AUTO] Confirmed 0 Watch Video & 0 Like tasks -> Switching to Surfing!', 'info');
+              }
+              await safeRemoveTab(runtimeState.ytViewerTabId);
+              runtimeState.ytViewerTabId = null;
+              runtimeState.ytPlaybackState = 'IDLE';
+              mode = 'surfing';
+              runtimeState.currentMode = mode;
+              likeStreak = 0;
+              surfSinceYtCheck = 0;
+              lastYtCheckAtMs = Date.now();
+              await persistRuntime();
+              broadcastStatus();
+              if (emptySearchActive && runtimeState.surfMainTabId) {
+                await sleep(2000);
+                runtimeState.lastHeartbeatMs = Date.now();
+                await persistRuntime();
+                if (runtimeState.running && !runtimeState.captchaPaused) {
+                  await clearAvisoCacheOnly();
+                  await chrome.tabs.reload(runtimeState.surfMainTabId, { bypassCache: true }).catch(function () {});
+                  await waitForTabComplete(runtimeState.surfMainTabId, 4000);
+                  await sleep(200);
+                }
+              }
+              continue;
+            }
+
+            // Fast 2-second continuous search cycle (YouTube only)
+            emptySearchActive = true;
+            emptySearchCycle += 1;
+            if (emptySearchCycle === 1 || emptySearchCycle % 15 === 0) {
+              await addLog('[SEARCH] 0 Watch/Like tasks found. Checking again every 2s...', 'info');
+            }
+            runtimeState.ytPlaybackState = 'IDLE';
+            runtimeState.activeTaskLabel = 'Searching Tasks (2s)';
+            runtimeState.lastHeartbeatMs = Date.now();
+            await persistRuntime();
+            broadcastStatus();
+            await sleep(2000);
+            runtimeState.lastHeartbeatMs = Date.now();
+            await persistRuntime();
+            if (runtimeState.running && settingsState.ytEnabled && !runtimeState.captchaPaused && runtimeState.ytMainTabId) {
+              await clearAvisoCacheOnly();
+              await chrome.tabs.reload(runtimeState.ytMainTabId, { bypassCache: true }).catch(function () {});
+              await waitForTabComplete(runtimeState.ytMainTabId, 4000);
+              await sleep(200);
+            }
+          }
+          continue;
         }
 
-        if (!runtimeState.running || !settingsState.ytEnabled) {
-          await safeRemoveTab(viewerTabId);
-          runtimeState.ytViewerTabId = null;
-          break;
+        if (!settingsState.surfEnabled) {
+          mode = 'youtube';
+          runtimeState.currentMode = mode;
+          await persistRuntime();
+          continue;
         }
 
-        // Switch back to Aviso tab & poll every 200ms until Confirm viewing appears
-        runtimeState.ytPlaybackState = 'CONFIRMING';
-        await chrome.tabs.update(mainTabId, { active: true }).catch(function () {});
-        await persistRuntime();
-        broadcastStatus();
-
-        let confirmed = false;
-        const confirmStart = Date.now();
-        while (
-          runtimeState.running &&
+        if (
+          !emptySearchActive &&
           settingsState.ytEnabled &&
-          Date.now() - confirmStart < 15000
+          (surfSinceYtCheck >= 5 || Date.now() - lastYtCheckAtMs >= 5 * 60 * 1000)
         ) {
-          const cRes = await sendTabMessageSafe(mainTabId, { type: 'TRY_CLICK_CONFIRM_ONCE' });
-          if (cRes && cRes.clicked) {
-            confirmed = true;
-            if (cRes.balance) runtimeState.balance = cRes.balance;
-            break;
+          await addLog('[AUTO] Checking YouTube for new Watch Video / Like tasks...', 'info');
+          const newYtCount = await checkYouTubeHasVideoTasks();
+          surfSinceYtCheck = 0;
+          lastYtCheckAtMs = Date.now();
+          if (newYtCount > 0) {
+            await addLog(
+              '[AUTO] Found ' + newYtCount + ' new YouTube task(s) -> Switching back to YouTube mode!',
+              'ok'
+            );
+            await safeRemoveTab(runtimeState.surfViewerTabId);
+            runtimeState.surfViewerTabId = null;
+            runtimeState.surfStatusLabel = 'Idle';
+            mode = 'youtube';
+            runtimeState.currentMode = mode;
+            likeStreak = 0;
+            await persistRuntime();
+            broadcastStatus();
+            continue;
           }
-          await sleep(200);
+          await addLog('[AUTO] Still 0 Watch Video & 0 Like tasks -> Continuing Surfing ONLY.', 'info');
         }
 
-        await sleep(1800);
-        await safeRemoveTab(viewerTabId);
-        runtimeState.ytViewerTabId = null;
-        runtimeState.ytPlaybackState = 'IDLE';
-        if (confirmed) {
-          runtimeState.ytCount += 1;
-          await addLog('Watch Video confirmed! Total YT: ' + runtimeState.ytCount, 'ok');
-        } else {
-          await addLog('Confirm button timeout; moving to next task cleanly.', 'warn');
+        const surfOutcome = await executeOneSurfingStep();
+        if (surfOutcome === 'DONE_ONE') {
+          surfSinceYtCheck += 1;
+          emptySearchActive = false;
+          emptySearchCycle = 0;
+          continue;
         }
-        await persistRuntime();
-        broadcastStatus();
-        continue;
-      }
 
-      if (scanResp.action === 'STARTED_LIKE') {
-        runtimeState.likeStreak += 1;
-        runtimeState.ytPlaybackState = 'PLAYING';
-        runtimeState.ytTargetSec = 4;
-        runtimeState.ytWatchedSec = 1;
-        runtimeState.activeTaskLabel = 'Like: ' + (scanResp.title || 'YouTube');
-        await addLog('WatchVideo=0 -> Running Like task #' + runtimeState.likeStreak, 'info');
-        await persistRuntime();
-        broadcastStatus();
-
-        const likeTabId = await waitForOpenedTab(mainTabId, /youtube\.com|youtu\.be/i, 5000);
-        if (likeTabId) {
-          runtimeState.ytViewerTabId = likeTabId;
-          await chrome.tabs.update(likeTabId, { active: true }).catch(function () {});
-          await waitForTabComplete(likeTabId, 8000);
-          await sleep(2600);
-          await sendTabMessageSafe(likeTabId, { type: 'YT_CLICK_LIKE' });
-          await sleep(1400);
-          await chrome.tabs.update(mainTabId, { active: true }).catch(function () {});
-          await sleep(900);
-          const confirmRes = await sendTabMessageSafe(mainTabId, { type: 'TRY_CLICK_CONFIRM_ONCE' });
-          if (confirmRes && confirmRes.clicked) {
-            runtimeState.ytCount += 1;
-            if (confirmRes.balance) runtimeState.balance = confirmRes.balance;
+        if (surfOutcome === 'NONE_AVAILABLE') {
+          // Fast 2-second continuous alternating search cycle
+          emptySearchActive = true;
+          emptySearchCycle += 1;
+          if (emptySearchCycle === 1 || emptySearchCycle % 15 === 0) {
+            await addLog(
+              settingsState.ytEnabled
+                ? '[SEARCH] Both Video & Surfing have 0 tasks. Fast 2s alternating search active...'
+                : '[SEARCH] 0 Surfing tasks found. Fast 2s search active...',
+              'info'
+            );
           }
-          await sleep(1500);
-          await safeRemoveTab(likeTabId);
-          runtimeState.ytViewerTabId = null;
-        }
-        runtimeState.ytPlaybackState = 'IDLE';
-        await persistRuntime();
-        broadcastStatus();
-      }
-    }
-  } finally {
-    ytLoopActive = false;
-  }
-}
-
-// ---------------- Surfing Automation Loop (Parallel) ----------------
-
-async function runSurfingLoop() {
-  if (surfLoopActive) return;
-  surfLoopActive = true;
-  await addLog('Surfing engine started.', 'ok');
-
-  try {
-    while (runtimeState.running && settingsState.surfEnabled) {
-      if (runtimeState.captchaPaused) {
-        runtimeState.surfStatusLabel = 'Paused (Captcha)';
-        await sleep(800);
-        continue;
-      }
-
-      if (runtimeState.surfViewerTabId) {
-        await safeRemoveTab(runtimeState.surfViewerTabId);
-        runtimeState.surfViewerTabId = null;
-      }
-
-      const surfTabId = await getOrOpenMainTab(runtimeState.surfMainTabId, CFG.AVISO_SURF_URL);
-      runtimeState.surfMainTabId = surfTabId;
-      await waitForTabComplete(surfTabId, 6000);
-      await injectVisibilityShield(surfTabId);
-      await sleep(300);
-
-      const scanResp = await sendTabMessageSafe(surfTabId, { type: 'SCAN_OR_START_SURF' });
-      if (!scanResp) {
-        await chrome.tabs.reload(surfTabId).catch(function () {});
-        await waitForTabComplete(surfTabId, 8000);
-        await sleep(800);
-        continue;
-      }
-
-      if (scanResp.balance) runtimeState.balance = scanResp.balance;
-
-      if (scanResp.action === 'CONFIRMED_ORPHAN') {
-        runtimeState.surfCount += 1;
-        await addLog('Confirmed pending Surfing task.', 'ok');
-        await sleep(2000);
-        await persistRuntime();
-        broadcastStatus();
-        continue;
-      }
-
-      if (scanResp.action === 'NONE_AVAILABLE') {
-        runtimeState.surfStatusLabel = 'Cooldown 45s';
-        await addLog('No Surfing tasks available. Sleeping 45s...', 'warn');
-        await persistRuntime();
-        broadcastStatus();
-        for (let i = 0; i < 45 && runtimeState.running && settingsState.surfEnabled; i += 1) {
-          if (runtimeState.captchaPaused) break;
-          await sleep(1000);
-        }
-        if (runtimeState.running && settingsState.surfEnabled && !runtimeState.captchaPaused) {
-          await chrome.tabs.update(surfTabId, { url: CFG.AVISO_SURF_URL }).catch(function () {});
-          await waitForTabComplete(surfTabId, 8000);
-        }
-        continue;
-      }
-
-      if (scanResp.action === 'STARTED_SURF') {
-        const waitTotalSec = (Number(scanResp.tariffSeconds) || 15) + 4;
-        runtimeState.surfTargetSec = waitTotalSec;
-        runtimeState.surfRemainingSec = waitTotalSec;
-        runtimeState.surfStatusLabel = 'Surfing: ' + (scanResp.title || 'Site');
-        await addLog('Started Surfing (' + scanResp.tariffSeconds + 's + 4s)', 'info');
-        await persistRuntime();
-        broadcastStatus();
-
-        const viewTabId = await waitForOpenedTab(surfTabId, /^https?:\/\//i, 5000);
-        runtimeState.surfViewerTabId = viewTabId;
-        if (viewTabId) {
-          await injectVisibilityShield(viewTabId);
-        }
-
-        for (let rem = waitTotalSec; rem > 0; rem -= 1) {
-          if (!runtimeState.running || !settingsState.surfEnabled) break;
-          while (runtimeState.captchaPaused && runtimeState.running) {
-            await sleep(500);
-          }
-          runtimeState.surfRemainingSec = rem;
+          runtimeState.surfStatusLabel = 'Searching (2s)';
+          runtimeState.activeTaskLabel = 'Searching Tasks (2s)';
+          runtimeState.lastHeartbeatMs = Date.now();
+          await persistRuntime();
           broadcastStatus();
-          await sleep(1000);
-        }
-        runtimeState.surfRemainingSec = 0;
 
-        if (!runtimeState.running || !settingsState.surfEnabled) {
-          await safeRemoveTab(viewTabId);
-          runtimeState.surfViewerTabId = null;
-          break;
-        }
+          await sleep(2000);
+          runtimeState.lastHeartbeatMs = Date.now();
+          await persistRuntime();
 
-        await chrome.tabs.update(surfTabId, { active: true }).catch(function () {});
-        await sleep(300);
-
-        let confirmed = false;
-        const cDeadline = Date.now() + 12000;
-        while (runtimeState.running && settingsState.surfEnabled && Date.now() < cDeadline) {
-          const cRes = await sendTabMessageSafe(surfTabId, { type: 'TRY_CLICK_CONFIRM_ONCE' });
-          if (cRes && cRes.clicked) {
-            confirmed = true;
-            if (cRes.balance) runtimeState.balance = cRes.balance;
-            break;
+          if (runtimeState.running && !runtimeState.captchaPaused) {
+            if (settingsState.ytEnabled) {
+              mode = 'youtube';
+              runtimeState.currentMode = mode;
+              surfSinceYtCheck = 0;
+              lastYtCheckAtMs = Date.now();
+              await persistRuntime();
+              const ytTabId = await getOrOpenMainTab(runtimeState.ytMainTabId, CFG.AVISO_YOUTUBE_URL);
+              runtimeState.ytMainTabId = ytTabId;
+              await clearAvisoCacheOnly();
+              await chrome.tabs.reload(ytTabId, { bypassCache: true }).catch(function () {});
+              await waitForTabComplete(ytTabId, 4000);
+              await sleep(200);
+            } else if (runtimeState.surfMainTabId) {
+              await clearAvisoCacheOnly();
+              await chrome.tabs.reload(runtimeState.surfMainTabId, { bypassCache: true }).catch(function () {});
+              await waitForTabComplete(runtimeState.surfMainTabId, 4000);
+              await sleep(200);
+            }
           }
-          await sleep(250);
         }
-
-        await sleep(2500);
-        await safeRemoveTab(viewTabId);
-        runtimeState.surfViewerTabId = null;
-        if (confirmed) {
-          runtimeState.surfCount += 1;
-          await addLog('Surfing confirmed! Total Surf: ' + runtimeState.surfCount, 'ok');
-        }
-        runtimeState.surfStatusLabel = 'Idle';
-        await persistRuntime();
-        broadcastStatus();
+      } catch (stepErr) {
+        await addLog(
+          'Transient step warning (automation preserved): ' +
+            (stepErr && stepErr.message ? stepErr.message : String(stepErr)),
+          'warn'
+        );
+        await sleep(1500);
       }
     }
   } finally {
-    surfLoopActive = false;
+    automationLoopActive = false;
   }
 }
-
-// ---------------- Start / Stop Orchestration ----------------
 
 async function startAutomation() {
   await ensureStateLoaded();
@@ -2191,65 +4354,85 @@ async function startAutomation() {
   const limitMs = HOUR_MS_MAP[settingsState.hourLimit] || null;
   runtimeState.running = true;
   runtimeState.captchaPaused = false;
+  runtimeState.currentMode = settingsState.ytEnabled ? 'youtube' : 'surfing';
+  runtimeState.lastHeartbeatMs = Date.now();
   runtimeState.sessionStartedAt = Date.now();
   runtimeState.sessionStopAt = limitMs ? Date.now() + limitMs : null;
   await persistRuntime();
   broadcastStatus();
+  startKeepAliveLoop();
 
-  if (settingsState.ytEnabled) {
-    runYouTubeLoop();
-  }
-  if (settingsState.surfEnabled) {
-    runSurfingLoop();
-  }
+  runAutomationLoop();
 }
 
 async function stopAutomation(reason) {
+  const stopReason = reason || 'Manual stop';
   runtimeState.running = false;
   runtimeState.captchaPaused = false;
   runtimeState.ytPlaybackState = 'IDLE';
   runtimeState.activeTaskLabel = 'Stopped';
   runtimeState.surfStatusLabel = 'Stopped';
   runtimeState.sessionStopAt = null;
+  stopKeepAliveLoop();
+  try {
+    chrome.action.setBadgeText({ text: '' });
+    chrome.storage.local.remove(STORAGE_KEYS.LIVE_COUNTDOWN).catch(function () {});
+  } catch (_e) {}
   await triggerCaptchaAlarm(false);
   await safeRemoveTab(runtimeState.ytViewerTabId);
   await safeRemoveTab(runtimeState.surfViewerTabId);
   runtimeState.ytViewerTabId = null;
   runtimeState.surfViewerTabId = null;
   await persistRuntime();
-  await addLog('Automation stopped' + (reason ? ': ' + reason : '.'), 'warn');
+  await addLog('[ENGINE STOP] Reason: ' + stopReason, 'warn');
   broadcastStatus();
 }
 
-// ---------------- Alarms, Ports & Messages ----------------
-
 function registerCoreAlarms() {
-  chrome.alarms.create('heartbeat', { periodInMinutes: 0.5 });
+  chrome.alarms.create('avisoHeartbeat', { periodInMinutes: 0.5 });
   chrome.alarms.create('licenseCheck', { periodInMinutes: 1 });
   chrome.alarms.create('tokenRefresh', { periodInMinutes: 45 });
 }
 
+async function resumeEngineIfActive(requireStaleHeartbeat) {
+  await ensureStateLoaded();
+  if (!runtimeState.running) return;
+  if (runtimeState.sessionStopAt && Date.now() >= runtimeState.sessionStopAt) {
+    await stopAutomation('Hour Timer Lock completed.');
+    return;
+  }
+  startKeepAliveLoop();
+  const staleOk =
+    !requireStaleHeartbeat ||
+    !runtimeState.lastHeartbeatMs ||
+    Date.now() - Number(runtimeState.lastHeartbeatMs) > 12000;
+  if (
+    staleOk &&
+    !runtimeState.captchaPaused &&
+    (settingsState.ytEnabled || settingsState.surfEnabled) &&
+    !automationLoopActive
+  ) {
+    runAutomationLoop();
+  }
+}
+
 registerCoreAlarms();
+resumeEngineIfActive(false);
 
 chrome.runtime.onInstalled.addListener(function () {
   registerCoreAlarms();
+  resumeEngineIfActive(false);
 });
 
 chrome.runtime.onStartup.addListener(function () {
   registerCoreAlarms();
+  resumeEngineIfActive(true);
 });
 
 chrome.alarms.onAlarm.addListener(async function (alarm) {
   await ensureStateLoaded();
-  if (alarm.name === 'heartbeat') {
-    if (runtimeState.running) {
-      if (runtimeState.sessionStopAt && Date.now() >= runtimeState.sessionStopAt) {
-        await stopAutomation('Hour Timer Lock completed.');
-        return;
-      }
-      if (settingsState.ytEnabled && !ytLoopActive) runYouTubeLoop();
-      if (settingsState.surfEnabled && !surfLoopActive) runSurfingLoop();
-    }
+  if (alarm.name === 'avisoHeartbeat') {
+    await resumeEngineIfActive(true);
   } else if (alarm.name === 'licenseCheck') {
     if (runtimeState.awaitingTrial) {
       await checkAndClaimTelegramTrial().catch(function () {});
@@ -2266,7 +4449,6 @@ chrome.alarms.onAlarm.addListener(async function (alarm) {
   }
 });
 
-// Auto-claim 4H Free Trial when returning from Telegram tab (survives popup auto-close)
 chrome.tabs.onActivated.addListener(async function (activeInfo) {
   try {
     const res = await chrome.storage.local.get([STORAGE_KEYS.AWAITING_TRIAL]);
@@ -2291,6 +4473,10 @@ chrome.runtime.onConnect.addListener(function (port) {
   if (port.name === 'keepAlive') {
     port.onMessage.addListener(function (msg) {
       if (msg && msg.type === 'ping') {
+        if (runtimeState.running) {
+          runtimeState.lastHeartbeatMs = Date.now();
+          persistRuntime();
+        }
         try {
           port.postMessage({ type: 'pong', ts: Date.now() });
         } catch (_e) {}
@@ -2302,52 +4488,13 @@ chrome.runtime.onConnect.addListener(function (port) {
 chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (!msg || typeof msg !== 'object') return false;
 
-  if (msg.type === 'YT_PLAYBACK_TICK') {
-    if (
-      !runtimeState.running ||
-      !runtimeState.ytViewerTabId ||
-      !sender.tab ||
-      sender.tab.id !== runtimeState.ytViewerTabId
-    ) {
-      return false;
-    }
-
-    if (msg.isAd) {
-      runtimeState.ytPlaybackState = 'AD';
-      runtimeState.ytLastVideoTime = -1;
-      broadcastStatus();
-      return false;
-    }
-
-    if (msg.isPaused || !msg.isPlaying) {
-      runtimeState.ytPlaybackState = 'PAUSED';
-      runtimeState.ytLastVideoTime = Number(msg.currentTime) || 0;
-      broadcastStatus();
-      return false;
-    }
-
-    // Real Playback Advancement ONLY when PLAYING & !AD & !PAUSED
-    runtimeState.ytPlaybackState = 'PLAYING';
-    const curTime = Number(msg.currentTime) || 0;
-    if (runtimeState.ytLastVideoTime >= 0 && curTime > runtimeState.ytLastVideoTime) {
-      const delta = Math.min(curTime - runtimeState.ytLastVideoTime, 1.5);
-      runtimeState.ytWatchedSec = Math.min(
-        runtimeState.ytTargetSec,
-        Number((runtimeState.ytWatchedSec + delta).toFixed(2))
-      );
-    }
-    runtimeState.ytLastVideoTime = curTime;
-    broadcastStatus();
-    return false;
-  }
-
   if (msg.type === 'CAPTCHA_DETECTED') {
     if (!runtimeState.running) return false;
     if (!runtimeState.captchaPaused) {
       runtimeState.captchaPaused = true;
       runtimeState.captchaReason = msg.reason || 'Captcha challenge';
       runtimeState.captchaTabId = sender.tab ? sender.tab.id : null;
-      addLog('CAPTCHA DETECTED (' + runtimeState.captchaReason + ') — Automation paused!', 'error');
+      addLog('[ENGINE PAUSE] Reason: Captcha detected (' + runtimeState.captchaReason + ')', 'error');
       if (sender.tab && sender.tab.id) {
         chrome.tabs.update(sender.tab.id, { active: true }).catch(function () {});
       }
@@ -2381,11 +4528,12 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
 
   if (msg.type === 'GET_STATE') {
     ensureStateLoaded().then(async function () {
-      const res = await chrome.storage.local.get([STORAGE_KEYS.LOGS]);
+      const res = await chrome.storage.local.get([STORAGE_KEYS.LOGS, STORAGE_KEYS.LIVE_COUNTDOWN]);
       sendResponse({
         runtime: runtimeState,
         settings: settingsState,
         logs: res[STORAGE_KEYS.LOGS] || [],
+        liveCountdown: res[STORAGE_KEYS.LIVE_COUNTDOWN] || null,
         auth: authState
           ? {
               uid: authState.uid,
@@ -2435,7 +4583,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (msg.type === 'LOGOUT') {
     stopAutomation('Signed out').then(async function () {
       authState = null;
-      await chrome.storage.local.remove([STORAGE_KEYS.AUTH, STORAGE_KEYS.AWAITING_TRIAL]);
+      await chrome.storage.local.remove([STORAGE_KEYS.AUTH, STORAGE_KEYS.AWAITING_TRIAL, STORAGE_KEYS.LIVE_COUNTDOWN]);
       runtimeState.isPlanActive = false;
       runtimeState.planType = 'none';
       runtimeState.planExpiresAtMs = null;
@@ -2540,8 +4688,9 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       settingsState = Object.assign({}, settingsState, msg.patch || {});
       await chrome.storage.local.set({ [STORAGE_KEYS.SETTINGS]: settingsState });
       if (runtimeState.running) {
-        if (settingsState.ytEnabled && !ytLoopActive) runYouTubeLoop();
-        if (settingsState.surfEnabled && !surfLoopActive) runSurfingLoop();
+        if ((settingsState.ytEnabled || settingsState.surfEnabled) && !automationLoopActive) {
+          runAutomationLoop();
+        }
       }
       broadcastStatus();
       sendResponse({ ok: true, settings: settingsState });

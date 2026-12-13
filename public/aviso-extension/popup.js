@@ -58,6 +58,10 @@
     expiryText: document.getElementById('expiryText'),
     refreshLicenseBtn: document.getElementById('refreshLicenseBtn'),
     liveStatusPill: document.getElementById('liveStatusPill'),
+    liveStatusDot: document.getElementById('liveStatusDot'),
+    liveStatusLabel: document.getElementById('liveStatusLabel'),
+    popupRingProgress: document.getElementById('popupRingProgress'),
+    popupRingSec: document.getElementById('popupRingSec'),
     countdownText: document.getElementById('countdownText'),
     taskCaption: document.getElementById('taskCaption'),
     progressBar: document.getElementById('progressBar'),
@@ -685,38 +689,94 @@
 
     els.captchaBanner.classList.toggle('hidden', !rt.captchaPaused);
 
-    // Live Countdown Card
+    // Live Countdown Card (64px SVG Circular Ring + Animated Status + Shimmer Bar)
     const pill = els.liveStatusPill;
+    const dot = els.liveStatusDot;
+    const lbl = els.liveStatusLabel;
+    const ringProg = els.popupRingProgress;
+    const ringSecEl = els.popupRingSec;
+    const RING_C = 2 * Math.PI * 26;
+
+    const liveCd =
+      data.liveCountdown &&
+      data.liveCountdown.updatedAt &&
+      Date.now() - Number(data.liveCountdown.updatedAt) < 10000
+        ? data.liveCountdown
+        : null;
+
+    let statusText = rt.running ? 'SCANNING...' : 'IDLE';
+    let pillClass = 'status-pill status-idle';
+    let dotClass = 'live-dot dot-idle';
+
     if (rt.ytPlaybackState === 'PLAYING') {
-      pill.textContent = '▶ PLAYING';
-      pill.className = 'status-pill status-playing';
+      statusText = 'WATCHING';
+      pillClass = 'status-pill status-playing';
+      dotClass = 'live-dot dot-playing';
     } else if (rt.ytPlaybackState === 'PAUSED') {
-      pill.textContent = '⏸ PAUSED: Clicking Play...';
-      pill.className = 'status-pill status-paused';
+      statusText = 'PAUSED \u2022 PLAY';
+      pillClass = 'status-pill status-paused';
+      dotClass = 'live-dot dot-paused';
     } else if (rt.ytPlaybackState === 'AD') {
-      pill.textContent = '⏩ AD: Skipping Ad...';
-      pill.className = 'status-pill status-ad';
-    } else if (rt.surfRemainingSec > 0) {
-      pill.textContent = '🌐 SURFING';
-      pill.className = 'status-pill status-playing';
-    } else {
-      pill.textContent = rt.running ? 'SCANNING...' : 'IDLE';
-      pill.className = 'status-pill status-idle';
+      statusText = 'SKIPPING AD';
+      pillClass = 'status-pill status-skipping';
+      dotClass = 'live-dot dot-ad';
+    } else if (rt.ytPlaybackState === 'CONFIRMING') {
+      statusText = 'CONFIRMING';
+      pillClass = 'status-pill status-playing';
+      dotClass = 'live-dot dot-playing';
+    } else if (rt.surfRemainingSec > 0 && rt.running) {
+      statusText = 'SURFING';
+      pillClass = 'status-pill status-playing';
+      dotClass = 'live-dot dot-playing';
     }
 
-    if (rt.ytTargetSec > 0 && rt.running) {
-      els.countdownText.textContent =
-        Number(rt.ytWatchedSec || 0).toFixed(1) + 's / ' + rt.ytTargetSec + 's';
-      const pct = Math.min(100, Math.round(((rt.ytWatchedSec || 0) / rt.ytTargetSec) * 100));
-      els.progressBar.style.width = pct + '%';
-    } else if (rt.surfTargetSec > 0 && rt.surfRemainingSec > 0) {
-      const elapsedSurf = rt.surfTargetSec - rt.surfRemainingSec;
-      els.countdownText.textContent = rt.surfRemainingSec + 's left (' + rt.surfTargetSec + 's)';
-      const pctSurf = Math.min(100, Math.round((elapsedSurf / rt.surfTargetSec) * 100));
-      els.progressBar.style.width = pctSurf + '%';
+    pill.className = pillClass;
+    if (dot) dot.className = dotClass;
+    if (lbl) {
+      lbl.textContent = statusText;
     } else {
-      els.countdownText.textContent = '0.0s / 0s';
+      pill.textContent = statusText;
+    }
+
+    let targetSec = 0;
+    let elapsedSec = 0;
+    let remSec = 0;
+
+    if (rt.running && rt.ytTargetSec > 0 && rt.currentMode !== 'surfing') {
+      targetSec = Number(rt.ytTargetSec);
+      elapsedSec = Number(
+        liveCd && typeof liveCd.playedSeconds === 'number'
+          ? liveCd.playedSeconds
+          : rt.ytWatchedSec || 0
+      );
+      remSec = Math.max(0, targetSec - elapsedSec);
+    } else if (rt.running && rt.surfTargetSec > 0 && rt.surfRemainingSec > 0) {
+      targetSec = Number(rt.surfTargetSec);
+      remSec = Number(rt.surfRemainingSec || 0);
+      elapsedSec = Math.max(0, targetSec - remSec);
+    }
+
+    if (targetSec > 0) {
+      const ratio = Math.max(0, Math.min(1, elapsedSec / targetSec));
+      const pct = Math.min(100, Math.round(ratio * 100));
+      els.countdownText.textContent =
+        Math.floor(elapsedSec) + 's / ' + Math.round(targetSec) + 's';
+      els.progressBar.style.width = pct + '%';
+      if (ringProg) {
+        ringProg.style.strokeDashoffset = (RING_C * (1 - ratio)).toFixed(2);
+      }
+      if (ringSecEl) {
+        ringSecEl.textContent = String(Math.ceil(remSec)).padStart(2, '0') + 's';
+      }
+    } else {
+      els.countdownText.textContent = '0s / 0s';
       els.progressBar.style.width = '0%';
+      if (ringProg) {
+        ringProg.style.strokeDashoffset = RING_C.toFixed(2);
+      }
+      if (ringSecEl) {
+        ringSecEl.textContent = rt.running ? '...' : '00s';
+      }
     }
 
     els.taskCaption.textContent = rt.activeTaskLabel || rt.surfStatusLabel || 'Idle';

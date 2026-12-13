@@ -147,13 +147,43 @@
 
         <!-- Live Countdown Card -->
         <div class="card live-card">
-          <div class="row-between">
-            <span id="liveStatusPill" class="status-pill status-idle">IDLE</span>
-            <span id="countdownText" class="countdown-num">0.0s / 0s</span>
-          </div>
-          <div class="task-caption" id="taskCaption">Ready to start YouTube &amp; Surfing</div>
-          <div class="progress-track">
-            <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+          <div class="live-hero">
+            <div class="ring-wrap" aria-hidden="true">
+              <svg class="ring-svg" width="64" height="64" viewBox="0 0 64 64">
+                <defs>
+                  <linearGradient id="popupRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stop-color="#a855f7" />
+                    <stop offset="100%" stop-color="#ec4899" />
+                  </linearGradient>
+                </defs>
+                <circle class="ring-track" cx="32" cy="32" r="26" />
+                <circle
+                  id="popupRingProgress"
+                  class="ring-progress"
+                  cx="32"
+                  cy="32"
+                  r="26"
+                  stroke="url(#popupRingGrad)"
+                  stroke-dasharray="163.36"
+                  stroke-dashoffset="163.36"
+                  transform="rotate(-90 32 32)"
+                />
+              </svg>
+              <span id="popupRingSec" class="ring-sec-text">00s</span>
+            </div>
+            <div class="live-meta">
+              <div class="row-between">
+                <span id="liveStatusPill" class="status-pill status-idle">
+                  <span id="liveStatusDot" class="live-dot dot-idle"></span>
+                  <span id="liveStatusLabel">IDLE</span>
+                </span>
+                <span id="countdownText" class="countdown-num">0.0s / 0s</span>
+              </div>
+              <div class="task-caption" id="taskCaption">Ready to start YouTube &amp; Surfing</div>
+              <div class="progress-track">
+                <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
           </div>
           <div class="stats-grid">
             <div class="stat-box">

@@ -34,29 +34,31 @@
   }
 
   function isElementVisible(el) {
-    if (!el) return false;
+    if (!el || !el.getBoundingClientRect) return false;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-    const style = window.getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    if (rect.width <= 4 || rect.height <= 4) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
   }
 
   function detectCaptchaOnPage() {
-    // 1. Google reCAPTCHA / hCaptcha / Cloudflare Turnstile / Yandex SmartCaptcha iframes & widgets
+    // 1. Genuine visible captcha challenge iframes & containers (exclude invisible v3 anchors)
     const selectors = [
-      'iframe[src*="recaptcha"]',
+      'iframe[src*="recaptcha/api2/bframe"]',
       'iframe[src*="hcaptcha.com"]',
       'iframe[src*="challenges.cloudflare.com"]',
       'iframe[src*="smartcaptcha"]',
-      'iframe[title*="reCAPTCHA" i]',
-      'iframe[title*="hCaptcha" i]',
-      '.g-recaptcha',
-      '.h-captcha',
       '.cf-turnstile',
       '.smart-captcha',
       'img[src*="captcha" i]',
       'img[alt*="captcha" i]',
-      'input[name*="captcha" i]',
     ];
 
     for (let i = 0; i < selectors.length; i += 1) {
@@ -68,16 +70,18 @@
       }
     }
 
-    // 2. Russian / English image captcha verification modals on Aviso or surf sites
-    const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+    // 2. Explicit captcha phrases ONLY (never match generic "подтвердите" / "подтвердите просмотр")
+    const bodyText = (document.body && document.body.innerText ? document.body.innerText : '')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
     const captchaTextMarkers = [
       'подтвердите, что вы не робот',
+      'я не робот',
+      'введите код с картинки',
       'введите символы с картинки',
-      'выберите все изображения',
+      "i'm not a robot",
       'verify you are human',
-      'checking your browser',
-      'проверка безопасности',
-      'решите капчу',
+      'just a moment',
     ];
     for (let k = 0; k < captchaTextMarkers.length; k += 1) {
       if (bodyText.indexOf(captchaTextMarkers[k]) !== -1) {
@@ -88,6 +92,8 @@
     return null;
   }
 
+  let consecutiveDetects = 0;
+
   refreshRunningFlag();
   try {
     chrome.storage.onChanged.addListener(function (changes) {
@@ -95,31 +101,41 @@
         activeFlag = Boolean(changes.aviso_running.newValue);
         if (!activeFlag) {
           lastCaptchaDetected = false;
+          consecutiveDetects = 0;
         }
       }
     });
   } catch (_e) {}
 
   setInterval(function () {
-    if (!activeFlag) return;
-    const reason = detectCaptchaOnPage();
-    if (reason && !lastCaptchaDetected) {
-      lastCaptchaDetected = true;
-      try {
-        chrome.runtime.sendMessage({
-          type: 'CAPTCHA_DETECTED',
-          reason: reason,
-          url: window.location.href,
-        });
-      } catch (_e) {}
-    } else if (!reason && lastCaptchaDetected) {
-      lastCaptchaDetected = false;
-      try {
-        chrome.runtime.sendMessage({
-          type: 'CAPTCHA_CLEARED',
-          url: window.location.href,
-        });
-      } catch (_e) {}
+    if (!activeFlag) {
+      consecutiveDetects = 0;
+      return;
     }
-  }, 1500);
+    const reason = detectCaptchaOnPage();
+    if (reason) {
+      consecutiveDetects += 1;
+      if (consecutiveDetects >= 2 && !lastCaptchaDetected) {
+        lastCaptchaDetected = true;
+        try {
+          chrome.runtime.sendMessage({
+            type: 'CAPTCHA_DETECTED',
+            reason: reason,
+            url: window.location.href,
+          });
+        } catch (_e) {}
+      }
+    } else {
+      consecutiveDetects = 0;
+      if (lastCaptchaDetected) {
+        lastCaptchaDetected = false;
+        try {
+          chrome.runtime.sendMessage({
+            type: 'CAPTCHA_CLEARED',
+            url: window.location.href,
+          });
+        } catch (_e) {}
+      }
+    }
+  }, 800);
 })();

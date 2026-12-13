@@ -20,6 +20,7 @@ export async function downloadExtensionZip(): Promise<void> {
   if (!rootFolder) {
     throw new Error('Could not initialize ZIP archive.');
   }
+  const archiveDate = new Date();
 
   await Promise.all(
     EXTENSION_FILES.map(async (filename) => {
@@ -29,21 +30,35 @@ export async function downloadExtensionZip(): Promise<void> {
       if (!response.ok) {
         throw new Error(`Missing extension file: ${filename} (${response.status})`);
       }
-      const text = await response.text();
-      if (filename !== 'popup.html' && filename !== 'offscreen.html' && text.trimStart().startsWith('<!doctype')) {
-        throw new Error(`Unexpected HTML fallback received for ${filename}`);
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength === 0) {
+        throw new Error(`Empty extension file: ${filename}`);
       }
-      rootFolder.file(filename, text);
+      if (filename !== 'popup.html' && filename !== 'offscreen.html') {
+        const headText = new TextDecoder().decode(buffer.slice(0, 64)).trimStart().toLowerCase();
+        if (headText.startsWith('<!doctype') || headText.startsWith('<html')) {
+          throw new Error(`Unexpected HTML fallback received for ${filename}`);
+        }
+      }
+      rootFolder.file(filename, buffer, { date: archiveDate });
     })
   );
 
-  const blob = await zip.generateAsync({ type: 'blob' });
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/zip',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
+  });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = 'aviso-extension.zip';
+  anchor.rel = 'noopener';
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 60000);
 }

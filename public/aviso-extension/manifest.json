@@ -12,13 +12,14 @@
     "webRequest",
     "webRequestAuthProvider",
     "notifications",
-    "offscreen"
+    "offscreen",
+    "browsingData"
   ],
   "host_permissions": [
     "https://aviso.bz/*",
     "https://*.aviso.bz/*",
-    "https://*.youtube.com/*",
-    "https://youtu.be/*",
+    "*://*.youtube.com/*",
+    "*://youtu.be/*",
     "https://api.nordvpn.com/*",
     "https://identitytoolkit.googleapis.com/*",
     "https://securetoken.googleapis.com/*",
@@ -46,8 +47,8 @@
     },
     {
       "matches": [
-        "https://*.youtube.com/*",
-        "https://youtu.be/*"
+        "*://*.youtube.com/*",
+        "*://youtu.be/*"
       ],
       "js": [
         "content-youtube.js",

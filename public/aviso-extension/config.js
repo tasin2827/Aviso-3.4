@@ -3,8 +3,8 @@
 // (Must match your Firebase Hosting Portal in src/firebaseConfig.ts).
 
 (function initAvisoExtensionConfig(globalScope) {
-  const FIREBASE_API_KEY = 'YOUR_FIREBASE_WEB_API_KEY';
-  const FIREBASE_PROJECT_ID = 'YOUR_FIREBASE_PROJECT_ID';
+  const FIREBASE_API_KEY = 'AIzaSyClG3yK76p6CfYH254sQ7w3qZZ1bb9-SjI';
+  const FIREBASE_PROJECT_ID = 'aviso-pro';
 
   globalScope.AVISO_EXT_CONFIG = {
     FIREBASE_API_KEY: FIREBASE_API_KEY,

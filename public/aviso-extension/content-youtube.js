@@ -96,26 +96,37 @@
 
   function trySkipAd() {
     const now = Date.now();
-    if (now - lastSkipClickAt < 450) return false;
+    if (now - lastSkipClickAt < 350) return false;
+
+    // Specifically target the exact Skip / Skip Ad button shown in the screenshot
     const selectors = [
       '.ytp-skip-ad-button',
       '.ytp-ad-skip-button',
       '.ytp-ad-skip-button-modern',
       '.ytp-ad-skip-button-container button',
       'button[id^="skip-button"]',
+      'div.ytp-ad-skip-button-container',
+      'div.ytp-ad-skip-button-slot',
+      '[class*="skip-ad"]',
+      '[class*="skip-button"]',
     ];
     for (let i = 0; i < selectors.length; i += 1) {
-      const btn = document.querySelector(selectors[i]);
-      if (btn && isVisible(btn)) {
+      const el = document.querySelector(selectors[i]);
+      if (el && isVisible(el)) {
         lastSkipClickAt = now;
-        dispatchTap(btn);
+        dispatchTap(el);
+        const clickableInner = el.querySelector('button, a, span, div');
+        if (clickableInner && isVisible(clickableInner)) {
+          dispatchTap(clickableInner);
+        }
         return true;
       }
     }
-    const allBtns = document.querySelectorAll('button, div[role="button"]');
+
+    const allBtns = document.querySelectorAll('button, div[role="button"], span, a');
     for (let j = 0; j < allBtns.length; j += 1) {
-      const txt = (allBtns[j].innerText || '').trim();
-      if (/^(skip|skip ad|skip ads|пропустить|пропустить рекламу)$/i.test(txt) && isVisible(allBtns[j])) {
+      const txt = (allBtns[j].innerText || allBtns[j].textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^(skip|skip ad|skip ads|пропустить|пропустить рекламу|skip\s*▶|▶)$/i.test(txt) && isVisible(allBtns[j])) {
         lastSkipClickAt = now;
         dispatchTap(allBtns[j]);
         return true;
@@ -124,30 +135,65 @@
     return false;
   }
 
-  function clickPlayOverlay() {
+  function clickPlayOverlay(video) {
     const now = Date.now();
-    if (now - lastPlayClickAt < 1100) return false;
+    if (now - lastPlayClickAt < 350) return false;
     lastPlayClickAt = now;
+
+    if (video) {
+      video.muted = true;
+      if (!video.paused && !video.ended && video.readyState >= 2) {
+        return false;
+      }
+    }
+
+    const mp = document.getElementById('movie_player');
+    if (mp) {
+      try { if (typeof mp.mute === 'function') mp.mute(); } catch (_e) {}
+      try { if (typeof mp.playVideo === 'function') mp.playVideo(); } catch (_e2) {}
+    }
+    if (video) {
+      try { video.play().catch(function () {}); } catch (_e3) {}
+    }
 
     const candidates = [
       document.querySelector('.ytp-large-play-button'),
+      document.querySelector('.ytp-play-button[data-title-no-tooltip="Play"]'),
       document.querySelector('.ytp-play-button[aria-label*="Play" i]'),
+      document.querySelector('.ytp-play-button[aria-label*="Воспроизвести" i]'),
+      document.querySelector('.ytp-play-button'),
       document.querySelector('button[aria-label*="Play" i]'),
+      document.querySelector('button[aria-label*="Воспроизвести" i]'),
       document.querySelector('button[aria-label*="Смотреть" i]'),
-      document.querySelector('#movie_player'),
-      document.querySelector('video'),
+      document.querySelector('.ytm-player-controls-overlay button'),
+      document.querySelector('.player-controls-content button'),
+      mp,
+      video || document.querySelector('video'),
     ];
     for (let i = 0; i < candidates.length; i += 1) {
-      if (candidates[i] && isVisible(candidates[i])) {
-        dispatchTap(candidates[i]);
-        return true;
+      const c = candidates[i];
+      if (!c || !isVisible(c)) continue;
+      if (c.classList && c.classList.contains('ytp-play-button')) {
+        const lbl = (c.getAttribute('aria-label') || c.getAttribute('title') || '').toLowerCase();
+        if (lbl && (lbl.indexOf('pause') !== -1 || lbl.indexOf('пауза') !== -1)) {
+          continue;
+        }
       }
+      dispatchTap(c);
+      return true;
     }
     return false;
   }
 
   function runPlaybackCheck() {
     const video = document.querySelector('video');
+    if (video) {
+      video.muted = true;
+    }
+    const mp = document.getElementById('movie_player');
+    if (mp) {
+      try { if (typeof mp.mute === 'function') mp.mute(); } catch (_e) {}
+    }
     const isAd = detectAdPlaying();
 
     if (isAd) {
@@ -178,12 +224,9 @@
       }
     }
     const stalledMs = now - lastMovementAt;
-    const isPausedOrStalled =
-      !video ||
-      video.paused ||
-      video.ended ||
-      video.readyState < 2 ||
-      (stalledMs >= 800 && currentTime <= lastSeenTime + 0.02);
+    const isExplicitPaused = !video || video.paused || video.ended || video.readyState < 2;
+    const isStalled3s = stalledMs >= 3000 && currentTime <= lastSeenTime + 0.02;
+    const isPausedOrStalled = isExplicitPaused || isStalled3s;
 
     if (isPausedOrStalled) {
       if (!pauseStartAt) {
@@ -193,9 +236,8 @@
         video.muted = true;
         video.play().catch(function () {});
       }
-      // Wait ~600ms before firing physical click on Play / Center to avoid double-toggling
-      if (now - pauseStartAt >= 600) {
-        clickPlayOverlay();
+      if (isExplicitPaused) {
+        clickPlayOverlay(video);
       }
       lastSeenTime = currentTime;
       sendTick({
