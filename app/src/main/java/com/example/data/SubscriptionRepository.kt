@@ -251,44 +251,66 @@ class SubscriptionRepository(
           else -> "none"
         }
 
+      val walletBalance =
+        runCatching {
+          extractNonNegativeDouble(
+            findFieldAny(data, "walletBalanceBdt", "wallet_balance_bdt", "walletBalance", "wallet_balance"),
+          ) ?: 0.0
+        }.getOrDefault(0.0)
+      val totalRefEarnings =
+        runCatching {
+          extractNonNegativeDouble(
+            findFieldAny(data, "totalReferralEarningsBdt", "total_referral_earnings_bdt", "referralEarnings"),
+          ) ?: 0.0
+        }.getOrDefault(0.0)
+      val totalRefs =
+        runCatching {
+          (findFieldAny(data, "totalReferrals", "total_referrals") as? Number)?.toLong()
+            ?: extractNonNegativeInt(findFieldAny(data, "totalReferrals", "total_referrals"))?.toLong()
+            ?: 0L
+        }.getOrDefault(0L)
+      val activatedCodeStr =
+        runCatching {
+          extractString(findFieldAny(data, "activatedByCode", "activatedCode", "activated_code"))
+        }.getOrNull()
+
       UserProfile(
         uid = snapshot.id,
-        email = extractString(findFieldAny(data, "email", "userEmail", "user_email")).orEmpty(),
-        boundDeviceId = extractString(findFieldAny(data, "boundDeviceId", "bound_device_id")).orEmpty(),
-        activeDeviceId = extractString(findFieldAny(data, "activeDeviceId", "active_device_id")).orEmpty(),
-        activeSessionToken = extractString(findFieldAny(data, "activeSessionToken", "active_session_token")).orEmpty(),
+        email = runCatching { extractString(findFieldAny(data, "email", "userEmail", "user_email")).orEmpty() }.getOrDefault(""),
+        boundDeviceId = runCatching { extractString(findFieldAny(data, "boundDeviceId", "bound_device_id")).orEmpty() }.getOrDefault(""),
+        activeDeviceId = runCatching { extractString(findFieldAny(data, "activeDeviceId", "active_device_id")).orEmpty() }.getOrDefault(""),
+        activeSessionToken = runCatching { extractString(findFieldAny(data, "activeSessionToken", "active_session_token")).orEmpty() }.getOrDefault(""),
         planType = resolvedPlan,
         expiresAt = expiresAtTs,
-        hasUsedTrial = extractBool(findFieldAny(data, "hasUsedTrial", "has_used_trial"), defaultValue = false),
+        hasUsedTrial = runCatching { extractBool(findFieldAny(data, "hasUsedTrial", "has_used_trial"), defaultValue = false) }.getOrDefault(false),
         lastApprovedRequestId =
-          extractString(
-            findFieldAny(
-              data,
-              "lastApprovedRequestId",
-              "last_approved_request_id",
-              "approvedRequestId",
-              "approved_request_id",
-            ),
-          ),
-        activatedCode = extractString(findFieldAny(data, "activatedCode", "activated_code")),
+          runCatching {
+            extractString(
+              findFieldAny(
+                data,
+                "lastApprovedRequestId",
+                "last_approved_request_id",
+                "approvedRequestId",
+                "approved_request_id",
+              ),
+            )
+          }.getOrNull(),
+        activatedCode = activatedCodeStr,
         createdAt = createdTs,
         updatedAt = updatedTs,
         durationDays = durationDays,
         subscriptionStatus = rawStatus,
-        referralCode = extractString(findFieldAny(data, "referralCode", "referral_code")),
-        referredBy = extractString(findFieldAny(data, "referredBy", "referred_by")),
-        referredByCode = extractString(findFieldAny(data, "referredByCode", "referred_by_code")),
-        walletBalanceBdt =
-          extractNonNegativeDouble(findFieldAny(data, "walletBalanceBdt", "wallet_balance_bdt", "walletBalance", "wallet_balance")) ?: 0.0,
-        totalReferralEarningsBdt =
-          extractNonNegativeDouble(findFieldAny(data, "totalReferralEarningsBdt", "total_referral_earnings_bdt", "referralEarnings")) ?: 0.0,
-        totalReferrals =
-          (findFieldAny(data, "totalReferrals", "total_referrals") as? Number)?.toLong()
-            ?: extractNonNegativeInt(findFieldAny(data, "totalReferrals", "total_referrals"))?.toLong()
-            ?: 0L,
+        referralCode = runCatching { extractString(findFieldAny(data, "referralCode", "referral_code")) }.getOrNull(),
+        referredBy = runCatching { extractString(findFieldAny(data, "referredBy", "referred_by")) }.getOrNull(),
+        referredByCode = runCatching { extractString(findFieldAny(data, "referredByCode", "referred_by_code")) }.getOrNull(),
+        walletBalanceBdt = walletBalance,
+        totalReferralEarningsBdt = totalRefEarnings,
+        totalReferrals = totalRefs,
       )
     } catch (_: Exception) {
-      snapshot.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      runCatching {
+        snapshot.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      }.getOrNull()
     }
   }
 
@@ -2080,7 +2102,16 @@ class SubscriptionRepository(
       val snap =
         runCatching { docRef.get(Source.SERVER).awaitTask() }
           .getOrElse { docRef.get().awaitTask() }
-      Result.success(parseUserProfileFromSnapshot(snap))
+      val profile = parseUserProfileFromSnapshot(snap)
+      // Read secondary fields defensively so malformed values never block plan unlocking
+      runCatching {
+        val data = snap.data.orEmpty()
+        val isBlocked = extractBool(findFieldAny(data, "isBlocked", "is_blocked", "blocked"), defaultValue = false)
+        if (isBlocked) {
+          android.util.Log.w("SubscriptionRepo", "fetchUserProfileFromServer uid=$uid flagged isBlocked=true")
+        }
+      }
+      Result.success(profile)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -2207,47 +2238,110 @@ class SubscriptionRepository(
   }
 
   suspend fun activateFreeTrial(deviceId: String): Result<Long> {
+    val cleanDeviceId = deviceId.trim()
+    val trialRef = db.collection("trial_devices").document(cleanDeviceId)
     return try {
       val uid = requireUserId()
-      val serverNowMs = syncServerTime(uid).getOrThrow()
+      val serverNowMs = syncServerTime(uid).getOrElse { err ->
+        val exactMsg = err.message ?: err.javaClass.simpleName
+        android.util.Log.e("SubscriptionRepo", "activateFreeTrial syncServerTime failed: $exactMsg", err)
+        return Result.failure(IllegalStateException("Trial time sync failed: $exactMsg", err))
+      }
       val userRef = db.collection("users").document(uid)
-      val trialRef = db.collection("trial_devices").document(deviceId)
-      val expiresAtMs = serverNowMs + AppConfig.TRIAL_DURATION_MS
+
+      // Pre-check trial_devices/{deviceId} safely before attempting creation
+      val existingTrialSnap =
+        try {
+          trialRef.get(Source.SERVER).awaitTask()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          android.util.Log.w(
+            "SubscriptionRepo",
+            "activateFreeTrial trial_devices pre-check get() failed: ${e.javaClass.simpleName}: ${e.message}",
+            e,
+          )
+          null
+        }
+      if (existingTrialSnap != null && existingTrialSnap.exists()) {
+        val msg = "Free trial already used on this device"
+        android.util.Log.w("SubscriptionRepo", "activateFreeTrial blocked: $msg ($cleanDeviceId)")
+        return Result.failure(IllegalStateException(msg))
+      }
+
+      val fourHoursMs = 4L * 60L * 60L * 1000L
+      val safeTrialDurationMs = minOf(AppConfig.TRIAL_DURATION_MS, fourHoursMs - 60_000L)
+      val expiresAtMs = serverNowMs + safeTrialDurationMs
       val expiresTs = Timestamp(Date(expiresAtMs))
 
-      db.runTransaction { tx ->
-        val trialSnap = tx.get(trialRef)
-        if (trialSnap.exists()) {
-          throw IllegalStateException("Free trial already used on this device")
-        }
-        val userSnap = tx.get(userRef)
-        if (userSnap.getBoolean("hasUsedTrial") == true) {
-          throw IllegalStateException("Free trial already used on this account.")
-        }
-        tx.set(
-          trialRef,
-          mapOf(
-            "uid" to uid,
-            "usedAt" to FieldValue.serverTimestamp(),
-          ),
+      val fullTrialUpdate =
+        mapOf<String, Any>(
+          "hasUsedTrial" to true,
+          "planType" to "trial",
+          "expiresAt" to expiresTs,
+          "planExpiresAt" to expiresTs,
+          "updatedAt" to FieldValue.serverTimestamp(),
         )
-        tx.update(
-          userRef,
-          mapOf(
-            "hasUsedTrial" to true,
-            "planType" to "trial",
-            "expiresAt" to expiresTs,
-          ),
+      val minimalTrialUpdate =
+        mapOf<String, Any>(
+          "hasUsedTrial" to true,
+          "planType" to "trial",
+          "expiresAt" to expiresTs,
         )
-        null
-      }.awaitTask()
+
+      suspend fun runTrialTransaction(userUpdates: Map<String, Any>) {
+        db.runTransaction { tx ->
+          val trialSnap = tx.get(trialRef)
+          if (trialSnap.exists()) {
+            throw IllegalStateException("Free trial already used on this device")
+          }
+          val userSnap = tx.get(userRef)
+          if (userSnap.getBoolean("hasUsedTrial") == true) {
+            throw IllegalStateException("Free trial already used on this account.")
+          }
+          tx.set(
+            trialRef,
+            mapOf(
+              "uid" to uid,
+              "usedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+          tx.update(userRef, userUpdates)
+          null
+        }.awaitTask()
+      }
+
+      try {
+        runTrialTransaction(fullTrialUpdate)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+        if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+          android.util.Log.w(
+            "SubscriptionRepo",
+            "activateFreeTrial 5-field update got PERMISSION_DENIED (${e.message}); retrying with minimal fields",
+          )
+          runTrialTransaction(minimalTrialUpdate)
+        } else {
+          throw e
+        }
+      }
 
       Result.success(expiresAtMs)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.WRITE, "trial_devices/$deviceId")
-      Result.failure(e)
+      val exactMsg = e.localizedMessage ?: e.message ?: e.javaClass.simpleName
+      android.util.Log.e(
+        "SubscriptionRepo",
+        "activateFreeTrial failed for device=$cleanDeviceId: ${e.javaClass.simpleName}: $exactMsg",
+        e,
+      )
+      handleFirestoreError(e, OperationType.WRITE, "trial_devices/$cleanDeviceId")
+      Result.failure(
+        if (e is IllegalStateException) e
+        else IllegalStateException(exactMsg, e),
+      )
     }
   }
 
@@ -2494,43 +2588,68 @@ class SubscriptionRepository(
       val expiresTs = Timestamp(Date(expiresAtMs))
       val userRef = db.collection("users").document(uid)
 
-      db.runTransaction { tx ->
-        val snap = tx.get(codeRef)
-        if (!snap.exists()) {
-          throw IllegalArgumentException("Invalid activation code.")
-        }
-        val active = snap.getBoolean("active") == true
-        val maxUses = snap.getLong("maxUses") ?: 0L
-        val usedCount = snap.getLong("usedCount") ?: 0L
-        val target = snap.getString("targetPackage")?.trim() ?: ""
-
-        if (!active || (maxUses != -1L && usedCount >= maxUses)) {
-          throw IllegalStateException("This activation code is expired or fully used.")
-        }
-        if (!target.equals("any", ignoreCase = true) && !target.equals(cleanBoxPackage, ignoreCase = true)) {
-          throw IllegalArgumentException("Invalid code for this package")
-        }
-
-        val nextUsedCount = usedCount + 1L
-        val nextActive = (maxUses == -1L) || (nextUsedCount < maxUses)
-
-        tx.update(
-          codeRef,
-          mapOf(
-            "usedCount" to nextUsedCount,
-            "active" to nextActive,
-          ),
+      val fullCodeUserUpdate =
+        mapOf<String, Any>(
+          "planType" to cleanBoxPackage,
+          "expiresAt" to expiresTs,
+          "planExpiresAt" to expiresTs,
+          "activatedByCode" to cleanCode,
         )
-        tx.update(
-          userRef,
-          mapOf(
-            "planType" to cleanBoxPackage,
-            "expiresAt" to expiresTs,
-            "activatedCode" to cleanCode,
-          ),
+      val legacyCodeUserUpdate =
+        mapOf<String, Any>(
+          "planType" to cleanBoxPackage,
+          "expiresAt" to expiresTs,
+          "activatedCode" to cleanCode,
         )
-        null
-      }.awaitTask()
+
+      suspend fun runCodeTransaction(userUpdates: Map<String, Any>) {
+        db.runTransaction { tx ->
+          val snap = tx.get(codeRef)
+          if (!snap.exists()) {
+            throw IllegalArgumentException("Invalid activation code.")
+          }
+          val active = snap.getBoolean("active") == true
+          val maxUses = snap.getLong("maxUses") ?: 0L
+          val usedCount = snap.getLong("usedCount") ?: 0L
+          val target = snap.getString("targetPackage")?.trim() ?: ""
+
+          if (!active || (maxUses != -1L && usedCount >= maxUses)) {
+            throw IllegalStateException("This activation code is expired or fully used.")
+          }
+          if (!target.equals("any", ignoreCase = true) && !target.equals(cleanBoxPackage, ignoreCase = true)) {
+            throw IllegalArgumentException("Invalid code for this package")
+          }
+
+          val nextUsedCount = usedCount + 1L
+          val nextActive = (maxUses == -1L) || (nextUsedCount < maxUses)
+
+          tx.update(
+            codeRef,
+            mapOf(
+              "usedCount" to nextUsedCount,
+              "active" to nextActive,
+            ),
+          )
+          tx.update(userRef, userUpdates)
+          null
+        }.awaitTask()
+      }
+
+      try {
+        runCodeTransaction(fullCodeUserUpdate)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+        if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+          android.util.Log.w(
+            "SubscriptionRepo",
+            "redeemActivationCode activatedByCode update got PERMISSION_DENIED (${e.message}); retrying with legacy fields",
+          )
+          runCodeTransaction(legacyCodeUserUpdate)
+        } else {
+          throw e
+        }
+      }
 
       Result.success(durationDays)
     } catch (e: CancellationException) {

@@ -12,6 +12,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -66,6 +72,10 @@ class AutomationForegroundService : Service() {
   @Volatile private var isHeartbeatRunning = false
   private var overlayWindowManager: WindowManager? = null
   private var overlayWrapper: OverlayHostFrameLayout? = null
+  private var keepAliveAudioTrack: AudioTrack? = null
+  private var keepAliveAudioThread: Thread? = null
+  @Volatile private var keepAliveAudioRunning = false
+  private var mediaSession: MediaSession? = null
 
   private val webViewHeartbeatRunnable =
     object : Runnable {
@@ -126,6 +136,17 @@ class AutomationForegroundService : Service() {
     overlayWindowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     createNotificationChannel()
     registerScreenStateReceiver()
+    if (!isExplicitStop && shouldAutoResume(this)) {
+      isServiceRunning = true
+      acquireLocks()
+      startKeepAliveAudio()
+      webViewManager.setBackgroundKeepAlive(true)
+      val bootNotification = buildNotification(engine.uiState.value)
+      lastNotificationMs = System.currentTimeMillis()
+      startForegroundCompat(bootNotification)
+      attachCallbacks()
+      resumePersistedSessionAsync()
+    }
   }
 
   private fun registerScreenStateReceiver() {
@@ -146,6 +167,7 @@ class AutomationForegroundService : Service() {
       ACTION_STOP -> {
         isExplicitStop = true
         isServiceRunning = false
+        persistShouldBeRunning(this, shouldRun = false)
         val reason =
           intent.getStringExtra(EXTRA_STOP_REASON)?.takeIf { it.isNotBlank() }
             ?: "Manual Stop command received"
@@ -156,10 +178,13 @@ class AutomationForegroundService : Service() {
         surfSupervisorJob = null
         gatekeeper.stopServiceMonitoring()
         cancelWatchdog(this)
+        cancelRestartReceiver(this)
         captchaAlertManager.silenceAlert()
+        webViewManager.setAppInBackground(false)
         webViewManager.setBackgroundKeepAlive(false)
         surfingEngine.stopSurfing()
         engine.stopAutomation()
+        stopKeepAliveAudio()
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -173,20 +198,24 @@ class AutomationForegroundService : Service() {
         val bgNotification = buildNotification(engine.uiState.value)
         lastNotificationMs = System.currentTimeMillis()
         startForegroundCompat(bgNotification)
-        if (!isExplicitStop && (engine.isSessionActive() || isServiceRunning)) {
+        if (!isExplicitStop && (engine.isSessionActive() || isServiceRunning || shouldAutoResume(this))) {
           isServiceRunning = true
           acquireLocks()
+          startKeepAliveAudio()
+          webViewManager.setAppInBackground(true)
           webViewManager.setBackgroundKeepAlive(true)
           attachServiceOverlay()
           startWebViewHeartbeat()
           scheduleWatchdog(this, 30_000L)
         } else if (isExplicitStop) {
+          stopKeepAliveAudio()
           stopForeground(STOP_FOREGROUND_REMOVE)
           stopSelf()
           return START_NOT_STICKY
         }
       }
       ACTION_APP_FOREGROUNDED -> {
+        webViewManager.setAppInBackground(false)
         detachServiceOverlay()
         if (!isExplicitStop && engine.isSessionActive()) {
           startWebViewHeartbeat()
@@ -196,6 +225,7 @@ class AutomationForegroundService : Service() {
         isExplicitStop = false
         isServiceRunning = true
         acquireLocks()
+        startKeepAliveAudio()
         registerScreenStateReceiver()
         webViewManager.setBackgroundKeepAlive(true)
         val initialNotification = buildNotification(engine.uiState.value)
@@ -204,7 +234,12 @@ class AutomationForegroundService : Service() {
         attachCallbacks()
         gatekeeper.startServiceMonitoring()
         engine.startAutomation()
-        val surfMode = engine.uiState.value.settings.taskMode == AutomationTaskMode.SURFING
+        val uiAfterStart = engine.uiState.value
+        val endMs =
+          if (uiAfterStart.isNonStop) 0L
+          else System.currentTimeMillis() + uiAfterStart.remainingMillis.coerceAtLeast(60_000L)
+        persistShouldBeRunning(this, shouldRun = true, isNonStop = uiAfterStart.isNonStop, endWallClockMs = endMs)
+        val surfMode = uiAfterStart.settings.taskMode == AutomationTaskMode.SURFING
         if (surfMode) {
           surfingEngine.applyPersistedFlags(surfingEngine.isSurfEnabled(), isSurfTaskMode = true)
         }
@@ -229,9 +264,17 @@ class AutomationForegroundService : Service() {
         }
       }
       ACTION_WATCHDOG_RESUME, null -> {
+        if (!shouldAutoResume(this) && !engine.isSessionActive() && intent == null) {
+          // Avoid restarting if explicitly stopped
+          stopKeepAliveAudio()
+          stopForeground(STOP_FOREGROUND_REMOVE)
+          stopSelf()
+          return START_NOT_STICKY
+        }
         isExplicitStop = false
         isServiceRunning = true
         acquireLocks()
+        startKeepAliveAudio()
         registerScreenStateReceiver()
         webViewManager.setBackgroundKeepAlive(true)
         val resumeNotification = buildNotification(engine.uiState.value)
@@ -252,43 +295,69 @@ class AutomationForegroundService : Service() {
           startSurfSupervisor()
           scheduleWatchdog(this, 30_000L)
         } else {
-          serviceScope.launch {
-            val container = (application as AvisoPulseApp).container
-            val session = engine.getPersistedActiveSession()
-            val stillValid =
-              session.running &&
-                (session.isNonStop || System.currentTimeMillis() < session.endWallClockMs)
-            if (stillValid) {
-              val cfg = container.settingsRepository.getCurrentConfig()
-              val isSurfMode = cfg.settings.taskMode == AutomationTaskMode.SURFING
-              gatekeeper.startServiceMonitoring()
-              engine.resumeFromPersistedSession(session)
-              surfingEngine.applyPersistedFlags(cfg.surfEnabled, isSurfMode)
-              if (cfg.surfEnabled || isSurfMode) {
-                surfingEngine.startSurfing(resetCounters = false)
-              }
-              ensureServiceProxyActive()
-              startWebViewHeartbeat()
-              startSurfSupervisor()
-              scheduleWatchdog(this@AutomationForegroundService, 30_000L)
-            } else {
-              isServiceRunning = false
-              engine.log(
-                LogLevel.WARN,
-                "[ENGINE STOP REASON] Service watchdog resume found no valid persisted session remaining",
-              )
-              stopWebViewHeartbeat()
-              detachServiceOverlay()
-              cancelWatchdog(this@AutomationForegroundService)
-              releaseLocks()
-              stopForeground(STOP_FOREGROUND_REMOVE)
-              stopSelf()
-            }
-          }
+          resumePersistedSessionAsync()
         }
       }
     }
     return START_STICKY
+  }
+
+  private fun resumePersistedSessionAsync() {
+    serviceScope.launch {
+      val container = (application as AvisoPulseApp).container
+      val session = engine.getPersistedActiveSession()
+      val sessionValid =
+        session.running &&
+          (session.isNonStop || System.currentTimeMillis() < session.endWallClockMs)
+      val prefValid = shouldAutoResume(this@AutomationForegroundService)
+      if (sessionValid) {
+        persistShouldBeRunning(
+          context = this@AutomationForegroundService,
+          shouldRun = true,
+          isNonStop = session.isNonStop,
+          endWallClockMs = session.endWallClockMs,
+        )
+        val cfg = container.settingsRepository.getCurrentConfig()
+        val isSurfMode = cfg.settings.taskMode == AutomationTaskMode.SURFING
+        gatekeeper.startServiceMonitoring()
+        if (!engine.isSessionActive()) {
+          engine.resumeFromPersistedSession(session)
+        }
+        surfingEngine.applyPersistedFlags(cfg.surfEnabled, isSurfMode)
+        if ((cfg.surfEnabled || isSurfMode) && !surfingEngine.isSurfRunning()) {
+          surfingEngine.startSurfing(resetCounters = false)
+        }
+        ensureServiceProxyActive()
+        startWebViewHeartbeat()
+        startSurfSupervisor()
+        scheduleWatchdog(this@AutomationForegroundService, 30_000L)
+      } else if (prefValid && !session.running) {
+        // Fallback when shouldBeRunning was committed synchronously before DataStore flushed
+        gatekeeper.startServiceMonitoring()
+        if (!engine.isSessionActive()) {
+          engine.startAutomation()
+        }
+        ensureServiceProxyActive()
+        startWebViewHeartbeat()
+        startSurfSupervisor()
+        scheduleWatchdog(this@AutomationForegroundService, 30_000L)
+      } else {
+        isServiceRunning = false
+        persistShouldBeRunning(this@AutomationForegroundService, shouldRun = false)
+        engine.log(
+          LogLevel.WARN,
+          "[ENGINE STOP REASON] Service watchdog resume found no valid persisted session remaining",
+        )
+        stopWebViewHeartbeat()
+        detachServiceOverlay()
+        cancelWatchdog(this@AutomationForegroundService)
+        cancelRestartReceiver(this@AutomationForegroundService)
+        stopKeepAliveAudio()
+        releaseLocks()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+      }
+    }
   }
 
   private fun ensureServiceProxyActive() {
@@ -302,6 +371,17 @@ class AutomationForegroundService : Service() {
 
   private fun startForegroundCompat(notification: Notification) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      val okDataMedia =
+        runCatching {
+          startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+              ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+          )
+        }
+      if (okDataMedia.isSuccess) return
+
       val okCombined =
         runCatching {
           startForeground(
@@ -333,6 +413,17 @@ class AutomationForegroundService : Service() {
         }
       if (okData.isSuccess) return
     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val okDataMedia =
+        runCatching {
+          startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+              ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+          )
+        }
+      if (okDataMedia.isSuccess) return
+
       val okData =
         runCatching {
           startForeground(
@@ -378,6 +469,7 @@ class AutomationForegroundService : Service() {
       onCompleted = {
         isExplicitStop = true
         isServiceRunning = false
+        persistShouldBeRunning(this, shouldRun = false)
         engine.log(LogLevel.WARN, "[ENGINE STOP REASON] Selected automation duration timer completed")
         stopWebViewHeartbeat()
         detachServiceOverlay()
@@ -385,8 +477,11 @@ class AutomationForegroundService : Service() {
         surfSupervisorJob = null
         gatekeeper.stopServiceMonitoring()
         cancelWatchdog(this)
+        cancelRestartReceiver(this)
+        webViewManager.setAppInBackground(false)
         webViewManager.setBackgroundKeepAlive(false)
         surfingEngine.stopSurfing()
+        stopKeepAliveAudio()
         releaseLocks()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
@@ -539,6 +634,7 @@ class AutomationForegroundService : Service() {
   private fun stopDueToGateEvent(title: String, body: String) {
     isExplicitStop = true
     isServiceRunning = false
+    persistShouldBeRunning(this, shouldRun = false)
     engine.log(LogLevel.WARN, "[ENGINE STOP REASON] Gatekeeper ($title): $body")
     stopWebViewHeartbeat()
     detachServiceOverlay()
@@ -546,10 +642,13 @@ class AutomationForegroundService : Service() {
     surfSupervisorJob = null
     gatekeeper.stopServiceMonitoring()
     cancelWatchdog(this)
+    cancelRestartReceiver(this)
     captchaAlertManager.silenceAlert()
+    webViewManager.setAppInBackground(false)
     webViewManager.setBackgroundKeepAlive(false)
     surfingEngine.stopSurfing()
     engine.stopAutomation()
+    stopKeepAliveAudio()
     releaseLocks()
     runCatching {
       val openIntent =
@@ -579,20 +678,24 @@ class AutomationForegroundService : Service() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    if (!isExplicitStop && engine.isSessionActive()) {
+    if (!isExplicitStop && (engine.isSessionActive() || shouldAutoResume(this))) {
       acquireLocks()
+      startKeepAliveAudio()
+      webViewManager.setAppInBackground(true)
       webViewManager.setBackgroundKeepAlive(true)
       attachServiceOverlay()
       startWebViewHeartbeat()
-      scheduleWatchdog(this, 1_500L)
+      scheduleRestartReceiver(this, 2_500L)
+      scheduleWatchdog(this, 5_000L)
     }
     super.onTaskRemoved(rootIntent)
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {
-    if (!isExplicitStop && engine.isSessionActive()) {
-      engine.log(LogLevel.WARN, "Service OS timeout (fgsType=$fgsType) -> rescheduling watchdog")
-      scheduleWatchdog(this, 1_500L)
+    if (!isExplicitStop && (engine.isSessionActive() || shouldAutoResume(this))) {
+      engine.log(LogLevel.WARN, "Service OS timeout (fgsType=$fgsType) -> rescheduling restart")
+      scheduleRestartReceiver(this, 2_500L)
+      scheduleWatchdog(this, 5_000L)
     }
     stopSelf(startId)
   }
@@ -601,9 +704,10 @@ class AutomationForegroundService : Service() {
     isServiceRunning = false
     stopWebViewHeartbeat()
     detachServiceOverlay()
-    if (!isExplicitStop && engine.isSessionActive()) {
-      engine.log(LogLevel.WARN, "Service destroyed while active -> rescheduling watchdog")
-      scheduleWatchdog(this, 1_500L)
+    if (!isExplicitStop && (engine.isSessionActive() || shouldAutoResume(this))) {
+      engine.log(LogLevel.WARN, "Service destroyed while active -> scheduling +2500ms restart")
+      scheduleRestartReceiver(this, 2_500L)
+      scheduleWatchdog(this, 5_000L)
     }
     if (isScreenReceiverRegistered) {
       runCatching { unregisterReceiver(screenStateReceiver) }
@@ -618,6 +722,7 @@ class AutomationForegroundService : Service() {
     gatekeeper.stopServiceMonitoring()
     serviceScope.cancel()
     engine.detachServiceCallbacks()
+    stopKeepAliveAudio()
     releaseLocks()
     super.onDestroy()
   }
@@ -695,6 +800,93 @@ class AutomationForegroundService : Service() {
       if (wifiLock?.isHeld == true) wifiLock?.release()
     }
     wifiLock = null
+  }
+
+  private fun startKeepAliveAudio() {
+    if (keepAliveAudioRunning) return
+    runCatching {
+      if (mediaSession == null) {
+        mediaSession =
+          MediaSession(applicationContext, "AvisoPulseKeepAlive").apply {
+            setPlaybackState(
+              PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                .build(),
+            )
+            isActive = true
+          }
+      } else {
+        mediaSession?.isActive = true
+      }
+    }
+    runCatching {
+      val sampleRate = 8_000
+      val minBuf =
+        AudioTrack.getMinBufferSize(
+          sampleRate,
+          AudioFormat.CHANNEL_OUT_MONO,
+          AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(1_024)
+      val track =
+        AudioTrack(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build(),
+          AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .build(),
+          minBuf,
+          AudioTrack.MODE_STREAM,
+          AudioManager.AUDIO_SESSION_ID_GENERATE,
+        )
+      if (track.state != AudioTrack.STATE_INITIALIZED) {
+        track.release()
+        return@runCatching
+      }
+      track.setVolume(0.001f)
+      track.play()
+      keepAliveAudioTrack = track
+      keepAliveAudioRunning = true
+      val silentBuffer = ByteArray(minBuf)
+      keepAliveAudioThread =
+        Thread(
+          {
+            while (keepAliveAudioRunning) {
+              val t = keepAliveAudioTrack ?: break
+              val written = runCatching { t.write(silentBuffer, 0, silentBuffer.size) }.getOrDefault(-1)
+              if (written < 0) break
+              runCatching { Thread.sleep(250L) }
+            }
+          },
+          "AvisoSilentKeepAlive",
+        ).apply {
+          isDaemon = true
+          start()
+        }
+    }
+  }
+
+  private fun stopKeepAliveAudio() {
+    keepAliveAudioRunning = false
+    runCatching { keepAliveAudioThread?.interrupt() }
+    keepAliveAudioThread = null
+    runCatching {
+      keepAliveAudioTrack?.let { t ->
+        if (t.playState == AudioTrack.PLAYSTATE_PLAYING) t.stop()
+        t.flush()
+        t.release()
+      }
+    }
+    keepAliveAudioTrack = null
+    runCatching {
+      mediaSession?.isActive = false
+      mediaSession?.release()
+    }
+    mediaSession = null
   }
 
   private fun createNotificationChannel() {
@@ -821,6 +1013,11 @@ class AutomationForegroundService : Service() {
     const val CHANNEL_ID = "aviso_pulse_engine_channel"
     const val NOTIFICATION_ID = 4041
     const val WATCHDOG_REQ_CODE = 4042
+    const val RESTART_REQ_CODE = 4043
+    private const val PREFS_WATCHDOG = "aviso_bg_watchdog"
+    private const val KEY_SHOULD_BE_RUNNING = "shouldBeRunning"
+    private const val KEY_IS_NON_STOP = "isNonStop"
+    private const val KEY_END_WALL_CLOCK_MS = "endWallClockMs"
     private const val MIN_NOTIFY_INTERVAL_MS = 2_000L
     private const val HEARTBEAT_INTERVAL_MS = 2_000L
     const val ACTION_START = "com.example.action.START_ENGINE"
@@ -835,8 +1032,36 @@ class AutomationForegroundService : Service() {
     @Volatile var isServiceRunning: Boolean = false
       private set
 
+    fun persistShouldBeRunning(
+      context: Context,
+      shouldRun: Boolean,
+      isNonStop: Boolean = true,
+      endWallClockMs: Long = 0L,
+    ) {
+      runCatching {
+        context.applicationContext
+          .getSharedPreferences(PREFS_WATCHDOG, Context.MODE_PRIVATE)
+          .edit()
+          .putBoolean(KEY_SHOULD_BE_RUNNING, shouldRun)
+          .putBoolean(KEY_IS_NON_STOP, isNonStop)
+          .putLong(KEY_END_WALL_CLOCK_MS, endWallClockMs)
+          .commit()
+      }
+    }
+
+    fun shouldAutoResume(context: Context): Boolean {
+      return runCatching {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_WATCHDOG, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_SHOULD_BE_RUNNING, false)) return@runCatching false
+        val isNonStop = prefs.getBoolean(KEY_IS_NON_STOP, true)
+        val endMs = prefs.getLong(KEY_END_WALL_CLOCK_MS, 0L)
+        isNonStop || endMs <= 0L || System.currentTimeMillis() < endMs
+      }.getOrDefault(false)
+    }
+
     fun start(context: Context) {
       isServiceRunning = true
+      persistShouldBeRunning(context, shouldRun = true, isNonStop = true, endWallClockMs = 0L)
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_START
       }
@@ -851,7 +1076,7 @@ class AutomationForegroundService : Service() {
     }
 
     fun onAppBackgrounded(context: Context) {
-      if (!isServiceRunning) return
+      if (!isServiceRunning && !shouldAutoResume(context)) return
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_APP_BACKGROUNDED
       }
@@ -859,7 +1084,7 @@ class AutomationForegroundService : Service() {
     }
 
     fun onAppForegrounded(context: Context) {
-      if (!isServiceRunning) return
+      if (!isServiceRunning && !shouldAutoResume(context)) return
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_APP_FOREGROUNDED
       }
@@ -874,11 +1099,52 @@ class AutomationForegroundService : Service() {
     }
 
     fun stop(context: Context, reason: String = "User pressed Stop") {
+      persistShouldBeRunning(context, shouldRun = false)
       val intent = Intent(context, AutomationForegroundService::class.java).apply {
         action = ACTION_STOP
         putExtra(EXTRA_STOP_REASON, reason)
       }
       runCatching { context.startService(intent) }
+    }
+
+    fun scheduleRestartReceiver(context: Context, delayMs: Long = 2_500L) {
+      runCatching {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val intent =
+          Intent(context, ServiceRestartReceiver::class.java).apply {
+            action = ServiceRestartReceiver.ACTION_RESTART_SERVICE
+          }
+        val pi =
+          PendingIntent.getBroadcast(
+            context,
+            RESTART_REQ_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          )
+        val triggerAt = SystemClock.elapsedRealtime() + delayMs
+        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+      }
+    }
+
+    fun cancelRestartReceiver(context: Context) {
+      runCatching {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val intent =
+          Intent(context, ServiceRestartReceiver::class.java).apply {
+            action = ServiceRestartReceiver.ACTION_RESTART_SERVICE
+          }
+        val pi =
+          PendingIntent.getBroadcast(
+            context,
+            RESTART_REQ_CODE,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+          )
+        if (pi != null) {
+          am.cancel(pi)
+          pi.cancel()
+        }
+      }
     }
 
     fun scheduleWatchdog(context: Context, delayMs: Long) {

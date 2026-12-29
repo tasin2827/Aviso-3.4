@@ -74,7 +74,7 @@ class WalletRepository(
       val pct =
         parseDoubleFlexible(
           findValue(data, "commissionPercent", "commission_percent", "referralPercent", "percent", "commission"),
-        )?.coerceIn(0.0, 100.0) ?: 10.0
+        )?.coerceIn(0.0, 100.0) ?: 0.0
       val minW =
         parseDoubleFlexible(
           findValue(data, "minWithdrawBdt", "min_withdraw_bdt", "minWithdraw", "min_withdraw", "minimumWithdraw"),
@@ -96,7 +96,7 @@ class WalletRepository(
                   if (fbErr == null && fbSnap != null && fbSnap.exists()) {
                     emitFrom(fbSnap)
                   } else {
-                    trySend(ReferralSettings())
+                    trySend(ReferralSettings(commissionPercent = 0.0, minWithdrawBdt = 100.0))
                   }
                 }
           }
@@ -147,6 +147,7 @@ class WalletRepository(
       awaitClose { }
       return@callbackFlow
     }
+    var lastSyncedCount = -1
     val reg =
       db.collection("referrals")
         .whereEqualTo("referrerUid", uid)
@@ -155,7 +156,19 @@ class WalletRepository(
             trySend(0)
             return@addSnapshotListener
           }
-          trySend(snap?.size() ?: 0)
+          val liveCount = snap?.size() ?: 0
+          trySend(liveCount)
+          if (liveCount != lastSyncedCount) {
+            lastSyncedCount = liveCount
+            // Optional best-effort sync; silently ignored if firestore.rules locks totalReferrals
+            try {
+              db.collection("users").document(uid)
+                .update("totalReferrals", liveCount.toLong())
+                .addOnFailureListener { /* Ignored intentionally */ }
+            } catch (_: Exception) {
+              // Ignored intentionally to never block live referrals count
+            }
+          }
         }
     awaitClose { reg.remove() }
   }

@@ -194,8 +194,9 @@ class WebViewManager(
   private fun applyActiveTabOrderOnMain(safeActive: Int) {
     val container = _persistentWebContainer ?: return
     val activeWebView = webViewForTab(safeActive)
-    for (idx in 0..3) {
-      val wv = webViewForTab(idx)
+    val slots = listOf(_mainWebView, _viewerWebView, _surfMainWebView, _surfViewerWebView)
+    slots.forEachIndexed { idx, wv ->
+      if (wv == null) return@forEachIndexed
       val isActive = idx == safeActive
       wv.visibility = View.VISIBLE
       wv.alpha = if (isActive) 1f else 0f
@@ -236,6 +237,7 @@ class WebViewManager(
   private var onSurfReturnToMainCallback: (() -> Unit)? = null
   private var pendingCaptureView: WebView? = null
   @Volatile private var keepBackgroundExecutionAlive: Boolean = false
+  @Volatile private var appInBackground: Boolean = false
   @Volatile private var isMainTabFakeHidden: Boolean = false
   @Volatile private var isSurfMainTabFakeHidden: Boolean = false
   @Volatile private var lastRoutedSurfUrl: String = ""
@@ -342,6 +344,79 @@ class WebViewManager(
     if (enabled) {
       ensureActiveTimers()
     }
+    applyLowRamProfileToAllWebViews()
+  }
+
+  fun setAppInBackground(inBackground: Boolean) {
+    appInBackground = inBackground
+    applyLowRamProfileToAllWebViews()
+  }
+
+  private fun isAuthOrCaptchaUrl(url: String): Boolean {
+    if (url.isBlank()) return false
+    val lower = url.lowercase()
+    return lower.contains("/login") ||
+      lower.contains("accounts.google.com") ||
+      lower.contains("signin") ||
+      lower.contains("captcha") ||
+      lower.contains("recaptcha") ||
+      lower.contains("hcaptcha") ||
+      lower.contains("turnstile") ||
+      lower.contains("challenge") ||
+      lower.contains("cf_chl")
+  }
+
+  private fun shouldUseLowRamProfile(): Boolean {
+    if (!keepBackgroundExecutionAlive || !appInBackground) return false
+    if (captchaAlertManager.state.value.isActive) return false
+    if (
+      isAuthOrCaptchaUrl(_mainUrl.value) ||
+        isAuthOrCaptchaUrl(_viewerUrl.value) ||
+        isAuthOrCaptchaUrl(_surfMainUrl.value) ||
+        isAuthOrCaptchaUrl(_surfViewerUrl.value)
+    ) {
+      return false
+    }
+    return true
+  }
+
+  private fun isBlockedHeavyMediaUrl(url: String): Boolean {
+    val clean = url.substringBefore('?').substringBefore('#').lowercase()
+    if (clean.contains("captcha") || clean.contains("recaptcha") || clean.contains("hcaptcha") ||
+      clean.contains("turnstile") || clean.contains("challenge") || clean.contains("verify")
+    ) {
+      return false
+    }
+    return clean.endsWith(".mp4") ||
+      clean.endsWith(".jpg") ||
+      clean.endsWith(".jpeg") ||
+      clean.endsWith(".png") ||
+      clean.endsWith(".webp") ||
+      clean.endsWith(".woff2")
+  }
+
+  private fun applyLowRamProfileToView(webView: WebView, lowRam: Boolean) {
+    runCatching {
+      webView.settings.loadsImagesAutomatically = !lowRam
+      webView.settings.blockNetworkImage = lowRam
+      webView.setLayerType(if (lowRam) View.LAYER_TYPE_NONE else View.LAYER_TYPE_HARDWARE, null)
+    }
+  }
+
+  private fun applyLowRamProfileToAllWebViews() {
+    val applyBlock = {
+      val lowRam = shouldUseLowRamProfile()
+      listOf(_mainWebView, _viewerWebView, _surfMainWebView, _surfViewerWebView).forEach { wv ->
+        if (wv != null) {
+          applyLowRamProfileToView(wv, lowRam)
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      applyBlock()
+    } else {
+      mainHandler.post(applyBlock)
+    }
   }
 
   init {
@@ -398,7 +473,8 @@ class WebViewManager(
     webView.isFocusable = true
     webView.isFocusableInTouchMode = true
     webView.setBackgroundColor(Color.WHITE)
-    webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+    val lowRam = shouldUseLowRamProfile()
+    webView.setLayerType(if (lowRam) View.LAYER_TYPE_NONE else View.LAYER_TYPE_HARDWARE, null)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       runCatching {
@@ -420,6 +496,8 @@ class WebViewManager(
       setSupportZoom(true)
       mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
       cacheMode = WebSettings.LOAD_DEFAULT
+      loadsImagesAutomatically = !lowRam
+      blockNetworkImage = lowRam
       userAgentString = currentUaMode.userAgent
     }
 
@@ -465,6 +543,17 @@ class WebViewManager(
             "Proxy Fail-Closed Active",
             emptyMap(),
             ByteArrayInputStream("Proxy blocked to prevent IP leak".toByteArray()),
+          )
+        }
+        // In background automation mode (not login/captcha), block heavy media on viewerWebView to keep RAM low
+        if (!isMain && !isSurf && shouldUseLowRamProfile() && isBlockedHeavyMediaUrl(url)) {
+          return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            204,
+            "Blocked Background Media",
+            emptyMap(),
+            ByteArrayInputStream(ByteArray(0)),
           )
         }
         return super.shouldInterceptRequest(view, request)
@@ -566,9 +655,11 @@ class WebViewManager(
           runCatching {
             view.evaluateJavascript(CaptchaAlertManager.buildDetectCaptchaJs(label)) { raw ->
               captchaAlertManager.handleDetectionResult(tabIdx, label, decodeJsEvalResult(raw))
+              applyLowRamProfileToAllWebViews()
             }
           }
         }
+        applyLowRamProfileToAllWebViews()
       }
 
       override fun onReceivedHttpError(
@@ -677,13 +768,16 @@ class WebViewManager(
         isSurf && isMain -> lastSurfMainRecoveryMs
         else -> lastSurfViewerRecoveryMs
       }
-    if (now - last < 3_000L) return
-    when {
-      !isSurf && isMain -> lastMainRecoveryMs = now
-      !isSurf && !isMain -> lastViewerRecoveryMs = now
-      isSurf && isMain -> lastSurfMainRecoveryMs = now
-      else -> lastSurfViewerRecoveryMs = now
+    val isThrottled = now - last < 3_000L
+    if (!isThrottled) {
+      when {
+        !isSurf && isMain -> lastMainRecoveryMs = now
+        !isSurf && !isMain -> lastViewerRecoveryMs = now
+        isSurf && isMain -> lastSurfMainRecoveryMs = now
+        else -> lastSurfViewerRecoveryMs = now
+      }
     }
+    val recreateDelayMs = if (isThrottled) 3_000L else 350L
 
     val target =
       oldView
@@ -781,7 +875,7 @@ class WebViewManager(
           _webViewGeneration.value = _webViewGeneration.value + 1
         }
       },
-      350L,
+      recreateDelayMs,
     )
   }
 
@@ -1478,7 +1572,7 @@ class WebViewManager(
     }
   }
 
-  suspend fun evaluateJs(tabIndex: Int, script: String, timeoutMs: Long = 5_000L): String {
+  suspend fun evaluateJs(tabIndex: Int, script: String, timeoutMs: Long = 7_000L): String {
     return withTimeoutOrNull(timeoutMs) {
       withContext(Dispatchers.Main) {
         val webView = webViewForTab(tabIndex)
@@ -1508,8 +1602,25 @@ class WebViewManager(
       lastViewerError = null
     }
     withContext(Dispatchers.Main) {
-      val targetViewer = if (isSurf) surfViewerWebView else viewerWebView
-      runCatching { targetViewer.stopLoading() }
+      if (isSurf) {
+        runCatching { _surfViewerWebView?.stopLoading() }
+      } else {
+        // Destroy viewerWebView completely after every completed task to free RAM
+        val deadViewer = _viewerWebView
+        _viewerWebView = null
+        _viewerUrl.value = "about:blank"
+        captchaAlertManager.clearTab(1)
+        if (deadViewer != null) {
+          runCatching {
+            (deadViewer.parent as? ViewGroup)?.removeView(deadViewer)
+            deadViewer.stopLoading()
+            deadViewer.clearHistory()
+            deadViewer.destroy()
+          }
+        }
+        _viewerVersion.value = _viewerVersion.value + 1
+        _webViewGeneration.value = _webViewGeneration.value + 1
+      }
     }
     val cfg = proxyManager.currentConfig.value
     if (cfg.enabled) {
