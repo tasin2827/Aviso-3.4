@@ -19,6 +19,8 @@ class AppContainer(app: Application) {
   val statsRepository by lazy { StatsRepository(app) }
   val authRepository by lazy { AuthRepository(app) }
   val subscriptionRepository by lazy { SubscriptionRepository(app) }
+  val walletRepository by lazy { com.example.data.WalletRepository(app) }
+  val cloneStorageRepository by lazy { com.example.data.CloneStorageRepository(app) }
   val subscriptionGatekeeper by lazy {
     SubscriptionGatekeeper(
       appContext = app,
@@ -90,6 +92,15 @@ class AvisoPulseApp : Application() {
 
   override fun onCreate() {
     super.onCreate()
+    // Ensure isolated WebView data directory suffix BEFORE any WebView creation in :cloneN processes
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+      val procName = Application.getProcessName()
+      val match = Regex(":clone(\\d+)$").find(procName)
+      val slotId = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+      if (slotId != null && slotId in 1..30) {
+        com.example.service.BaseCloneWorkerService.ensureWebViewDataDirSuffix(slotId)
+      }
+    }
     Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
       android.util.Log.e("AvisoPulseApp", "Unhandled error caught", throwable)
     }

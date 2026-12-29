@@ -389,7 +389,7 @@ class WebViewManager(
     }
   }
 
-  @SuppressLint("SetJavaScriptEnabled")
+  @SuppressLint("SetJavaScriptEnabled", "RestrictedApi")
   private fun configureWebView(webView: WebView, isMain: Boolean, isSurf: Boolean) {
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)

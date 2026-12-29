@@ -4,6 +4,16 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Which APK to build'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - debug
+          - release
 
 permissions:
   contents: write
@@ -17,16 +27,19 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
-      - name: Accept Android SDK Licenses
+      - name: Accept Android SDK Licenses & Ensure SDK 36.1
         run: |
-          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" "platforms;android-36.1" "build-tools;36.0.0" > /dev/null 2>&1 || true
           fi
 
       - name: Set up Gradle
@@ -34,10 +47,20 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Resolve Gradle Command
+        id: gradle_cmd
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Prepare Debug Keystore
         run: |
           if [ -f "debug.keystore.base64" ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
           elif [ ! -f "debug.keystore" ]; then
             keytool -genkey -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
@@ -45,17 +68,43 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Prepare Release Keystore
+        if: github.event_name != 'workflow_dispatch' || inputs.build_type == 'both' || inputs.build_type == 'release'
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/my-upload-key.jks"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$RELEASE_STORE_PASSWORD" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
+            echo "KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$RELEASE_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Using repository release signing secret."
+          else
+            keytool -genkey -v -keystore "$KS_PATH" \
+              -storepass android -alias upload -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=AvisoPulse,O=AvisoPulse,C=US"
+            echo "KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "No release keystore secret found; generated temporary upload keystore for CI build."
+          fi
+
       - name: Run Unit Tests
-        run: gradle :app:testDebugUnitTest --tests "com.example.ProxyAndParserUnitTest" --tests "com.example.ExampleUnitTest"
+        run: ${{ steps.gradle_cmd.outputs.cmd }} :app:testDebugUnitTest --no-daemon
 
       - name: Build, Align & Sign Universal Debug APK (V1 + V2 + V3)
+        if: github.event_name != 'workflow_dispatch' || inputs.build_type == 'both' || inputs.build_type == 'debug'
         run: |
-          gradle :app:assembleDebug
+          ${{ steps.gradle_cmd.outputs.cmd }} :app:assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk AvisoPulse-debug.apk
           BUILD_TOOLS_DIR="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
-            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 AvisoPulse-debug.apk AvisoPulse-aligned.apk
-            mv AvisoPulse-aligned.apk AvisoPulse-debug.apk
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 AvisoPulse-debug.apk AvisoPulse-debug-aligned.apk
+            mv AvisoPulse-debug-aligned.apk AvisoPulse-debug.apk
             "$BUILD_TOOLS_DIR/apksigner" sign \
               --ks debug.keystore \
               --ks-pass pass:android \
@@ -65,38 +114,69 @@ jobs:
               --v2-signing-enabled true \
               --v3-signing-enabled true \
               AvisoPulse-debug.apk
-            "$BUILD_TOOLS_DIR/apksigner" verify --min-sdk-version 21 AvisoPulse-debug.apk
+            "$BUILD_TOOLS_DIR/apksigner" verify --min-sdk-version 24 AvisoPulse-debug.apk
           else
             echo "Warning: Android build-tools zipalign/apksigner not found; keeping Gradle-signed APK"
           fi
-          zip -9 -X AvisoPulse-debug-android.zip AvisoPulse-debug.apk
+          zip -9 -X AvisoPulse-debug-android.zip AvisoPulse-debug.apk || true
 
-      - name: Upload Direct APK & Standard ZIP to GitHub Releases
+      - name: Build & Verify Release APK
+        if: github.event_name != 'workflow_dispatch' || inputs.build_type == 'both' || inputs.build_type == 'release'
+        run: |
+          ${{ steps.gradle_cmd.outputs.cmd }} :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk AvisoPulse-release.apk
+          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            "$BUILD_TOOLS_DIR/apksigner" verify --min-sdk-version 24 AvisoPulse-release.apk
+          fi
+          zip -9 -X AvisoPulse-release-android.zip AvisoPulse-release.apk || true
+
+      - name: Upload Direct APKs to GitHub Releases
         if: github.event_name != 'pull_request'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view latest-apk >/dev/null 2>&1; then
-            gh release upload latest-apk AvisoPulse-debug.apk AvisoPulse-debug-android.zip --clobber
-          else
-            gh release create latest-apk AvisoPulse-debug.apk AvisoPulse-debug-android.zip \
-              --target "${{ github.sha }}" \
-              --title "AvisoPulse Latest APK" \
-              --notes "Direct APK download (no ZIP extraction required), plus standard non-ZIP64 archive for Android File Manager."
+          ASSETS=()
+          for f in AvisoPulse-debug.apk AvisoPulse-debug-android.zip AvisoPulse-release.apk AvisoPulse-release-android.zip; do
+            if [ -f "$f" ]; then ASSETS+=("$f"); fi
+          done
+          if [ ${#ASSETS[@]} -gt 0 ]; then
+            if gh release view latest-apk >/dev/null 2>&1; then
+              gh release upload latest-apk "${ASSETS[@]}" --clobber
+            else
+              gh release create latest-apk "${ASSETS[@]}" \
+                --target "${{ github.sha }}" \
+                --title "AvisoPulse Latest APK" \
+                --notes "Direct Debug & Release APK downloads (no ZIP extraction required)."
+            fi
           fi
 
       - name: Upload Debug APK Artifact
+        if: hashFiles('AvisoPulse-debug.apk') != ''
         uses: actions/upload-artifact@v4
         with:
           name: AvisoPulse-debug-apk
           path: AvisoPulse-debug.apk
-          if-no-files-found: error
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Release APK Artifact
+        if: hashFiles('AvisoPulse-release.apk') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: AvisoPulse-release-apk
+          path: AvisoPulse-release.apk
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Write APK Download Summary
         run: |
           echo "### AvisoPulse APK Build Complete" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Direct APK (No Extraction Needed):** https://github.com/${{ github.repository }}/releases/download/latest-apk/AvisoPulse-debug.apk" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Standard Android-Extractable ZIP:** https://github.com/${{ github.repository }}/releases/download/latest-apk/AvisoPulse-debug-android.zip" >> "$GITHUB_STEP_SUMMARY"
-          echo "- *Tip: GitHub Actions Artifacts use ZIP64 which Android's default Files app may fail to extract ('Couldn't extract'). Always use the **Direct APK** link above or **Releases -> latest-apk**.*" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "AvisoPulse-debug.apk" ]; then
+            echo "- **Debug APK (Direct):** https://github.com/${{ github.repository }}/releases/download/latest-apk/AvisoPulse-debug.apk" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "AvisoPulse-release.apk" ]; then
+            echo "- **Release APK (Direct):** https://github.com/${{ github.repository }}/releases/download/latest-apk/AvisoPulse-release.apk" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "- *You can also download APK artifacts from the bottom of this Actions run page, or trigger **Actions → Build Android APK → Run workflow** anytime to rebuild.*" >> "$GITHUB_STEP_SUMMARY"

@@ -47,6 +47,9 @@ service cloud.firestore {
              (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp || data.expiresAt is int || data.expiresAt is string) &&
              (!('activatedCode' in data) || data.activatedCode == null || (data.activatedCode is string && isValidId(data.activatedCode))) &&
              (!('lastApprovedRequestId' in data) || data.lastApprovedRequestId == null || (data.lastApprovedRequestId is string && isValidId(data.lastApprovedRequestId))) &&
+             (!('referralCode' in data) || data.referralCode == null || (data.referralCode is string && isValidId(data.referralCode))) &&
+             (!('referredBy' in data) || data.referredBy == null || (data.referredBy is string && isValidId(data.referredBy))) &&
+             (!('referredByCode' in data) || data.referredByCode == null || (data.referredByCode is string && isValidId(data.referredByCode))) &&
              (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
     }
 
@@ -61,6 +64,8 @@ service cloud.firestore {
         (!('amountBdt' in data) || (data.amountBdt is int && data.amountBdt == data.amount)) &&
         (!('amountUsd' in data) || (data.amountUsd is number && data.amountUsd >= 0.01 && data.amountUsd <= 2000.0)) &&
         (!('amountCents' in data) || (data.amountCents is int && data.amountCents >= 1 && data.amountCents <= 200000)) &&
+        (!('referredBy' in data) || data.referredBy == null || (data.referredBy is string && isValidId(data.referredBy))) &&
+        (!('commissionPercent' in data) || (data.commissionPercent is number && data.commissionPercent >= 0 && data.commissionPercent <= 100)) &&
         data.status == 'pending' &&
         data.createdAt is timestamp &&
         data.createdAt <= request.time;
@@ -68,14 +73,14 @@ service cloud.firestore {
       let nagadBkashValid =
         data.paymentMethod in ['Nagad', 'bKash'] &&
         data.keys().hasAll(['uid', 'userEmail', 'packageType', 'amount', 'paymentMethod', 'senderNumber', 'trxId', 'status', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'userEmail', 'packageType', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'durationDays', 'paymentMethod', 'senderNumber', 'trxId', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'userEmail', 'packageType', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'durationDays', 'paymentMethod', 'senderNumber', 'trxId', 'referredBy', 'commissionPercent', 'status', 'createdAt']) &&
         data.senderNumber is string && data.senderNumber.matches('^01[0-9]{9}$') &&
         data.trxId is string && data.trxId.matches('^[A-Z0-9_\\-]{4,64}$');
 
       let binanceValid =
         data.paymentMethod == 'Binance' &&
         data.keys().hasAll(['uid', 'userEmail', 'packageType', 'durationDays', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'paymentMethod', 'binanceReceiverId', 'senderBinanceId', 'screenshotBase64', 'status', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'userEmail', 'packageType', 'durationDays', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'paymentMethod', 'binanceReceiverId', 'senderBinanceId', 'screenshotBase64', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'userEmail', 'packageType', 'durationDays', 'amount', 'amountBdt', 'amountUsd', 'amountCents', 'paymentMethod', 'binanceReceiverId', 'senderBinanceId', 'screenshotBase64', 'referredBy', 'commissionPercent', 'status', 'createdAt']) &&
         data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 365 &&
         data.amountBdt is int && data.amountBdt == data.amount &&
         data.amountUsd is number && data.amountUsd >= 0.01 && data.amountUsd <= 2000.0 &&
@@ -85,6 +90,46 @@ service cloud.firestore {
         data.screenshotBase64 is string && data.screenshotBase64.size() >= 20 && data.screenshotBase64.size() <= 220000;
 
       return commonValid && (nagadBkashValid || binanceValid);
+    }
+
+    function isValidWalletDepositCreate(data) {
+      let commonValid =
+        data.uid == request.auth.uid &&
+        data.userEmail is string && data.userEmail.size() <= 200 &&
+        data.amountBdt is number && data.amountBdt >= 20 && data.amountBdt <= 500000 &&
+        data.status == 'pending' &&
+        data.createdAt is timestamp &&
+        data.createdAt <= request.time;
+
+      let mfsValid =
+        data.paymentMethod in ['Nagad', 'bKash'] &&
+        data.keys().hasAll(['uid', 'userEmail', 'amountBdt', 'paymentMethod', 'senderNumber', 'trxId', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'userEmail', 'amountBdt', 'paymentMethod', 'senderNumber', 'trxId', 'receiverNumber', 'status', 'createdAt']) &&
+        data.senderNumber is string && data.senderNumber.matches('^01[0-9]{9}$') &&
+        data.trxId is string && data.trxId.matches('^[A-Z0-9_\\-]{4,64}$');
+
+      let binanceValid =
+        data.paymentMethod == 'Binance' &&
+        data.keys().hasAll(['uid', 'userEmail', 'amountBdt', 'paymentMethod', 'senderBinanceId', 'screenshotBase64', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'userEmail', 'amountBdt', 'paymentMethod', 'binanceReceiverId', 'senderBinanceId', 'screenshotBase64', 'status', 'createdAt']) &&
+        data.senderBinanceId is string && data.senderBinanceId.size() >= 2 && data.senderBinanceId.size() <= 100 &&
+        data.screenshotBase64 is string && data.screenshotBase64.size() >= 20 && data.screenshotBase64.size() <= 220000;
+
+      return commonValid && (mfsValid || binanceValid);
+    }
+
+    function isValidWithdrawalCreate(data) {
+      return data.keys().hasAll(['uid', 'userEmail', 'method', 'receiverAccount', 'amountBdt', 'status', 'createdAt']) &&
+             data.keys().hasOnly(['uid', 'userEmail', 'method', 'receiverAccount', 'amountBdt', 'note', 'status', 'createdAt']) &&
+             data.uid == request.auth.uid &&
+             data.userEmail is string && data.userEmail.size() <= 200 &&
+             data.method in ['bKash', 'Nagad', 'Binance'] &&
+             data.receiverAccount is string && data.receiverAccount.size() >= 3 && data.receiverAccount.size() <= 120 &&
+             data.amountBdt is number && data.amountBdt >= 1 && data.amountBdt <= 500000 &&
+             (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 300)) &&
+             data.status == 'pending' &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time;
     }
 
     function isApprovedStatusValue(val) {
@@ -187,8 +232,9 @@ service cloud.firestore {
                        isAdmin() || (
                          isOwner(userId) &&
                          incoming().keys().hasAll(['email', 'activeDeviceId', 'planType', 'hasUsedTrial', 'createdAt']) &&
-                         incoming().keys().hasOnly(['email', 'name', 'boundDeviceId', 'activeDeviceId', 'activeSessionToken', 'planType', 'hasUsedTrial', 'createdAt', 'expiresAt', 'serverPing']) &&
+                         incoming().keys().hasOnly(['email', 'name', 'boundDeviceId', 'activeDeviceId', 'activeSessionToken', 'planType', 'hasUsedTrial', 'createdAt', 'expiresAt', 'serverPing', 'referralCode', 'referredBy', 'referredByCode']) &&
                          (!('boundDeviceId' in incoming()) || incoming().boundDeviceId == incoming().activeDeviceId) &&
+                         (!('referredBy' in incoming()) || incoming().referredBy == null || incoming().referredBy != userId) &&
                          incoming().planType == 'none' &&
                          incoming().hasUsedTrial == false &&
                          (!('expiresAt' in incoming()) || incoming().expiresAt == null) &&
@@ -207,8 +253,9 @@ service cloud.firestore {
                        incoming().email == existing().email && (
                          // Action 1: Update single-device lock & session fields on login/re-login (boundDeviceId immutable once set)
                          (
-                           incoming().diff(existing()).affectedKeys().hasAny(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name']) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name']) &&
+                           incoming().diff(existing()).affectedKeys().hasAny(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name', 'referralCode']) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['activeDeviceId', 'activeSessionToken', 'boundDeviceId', 'serverPing', 'name', 'referralCode']) &&
+                           (!('referralCode' in existing()) || existing().referralCode == null || existing().referralCode == '' || !('referralCode' in incoming()) || incoming().referralCode == existing().referralCode) &&
                            (
                              !('boundDeviceId' in existing()) ||
                              existing().boundDeviceId == null ||
@@ -353,6 +400,89 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(packageId);
       allow list: if isSignedIn();
       allow create, update, delete: if isAdmin() && isValidId(packageId);
+    }
+
+    // 13. referral_codes/{code} — Exact doc lookup ONLY, never list!
+    match /referral_codes/{code} {
+      allow get: if isSignedIn() && isValidId(code);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       isValidId(code) &&
+                       incoming().keys().hasAll(['uid', 'code', 'email']) &&
+                       incoming().keys().hasOnly(['uid', 'code', 'email', 'createdAt']) &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().code == code;
+      allow update: if isSignedIn() &&
+                       isValidId(code) &&
+                       existing().uid == request.auth.uid &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().code == code;
+      allow delete: if isAdmin() && isValidId(code);
+    }
+
+    // 14. referrals/{referredUid}
+    match /referrals/{referredUid} {
+      allow get: if isSignedIn() && isValidId(referredUid) && (
+        request.auth.uid == referredUid ||
+        existing().referrerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().referrerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(referredUid) &&
+                       request.auth.uid == referredUid &&
+                       incoming().keys().hasAll(['referrerUid', 'referredUid', 'referredEmail', 'createdAt']) &&
+                       incoming().keys().hasOnly(['referrerUid', 'referredUid', 'referredEmail', 'referredCode', 'createdAt']) &&
+                       incoming().referredUid == request.auth.uid &&
+                       incoming().referrerUid != request.auth.uid &&
+                       isValidId(incoming().referrerUid) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time;
+      allow update, delete: if isAdmin() && isValidId(referredUid);
+    }
+
+    // 15. referral_commissions/{commissionId} — Admin/server writes ONLY
+    match /referral_commissions/{commissionId} {
+      allow get: if isSignedIn() && isValidId(commissionId) && (
+        existing().referrerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().referrerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create, update, delete: if isAdmin() && isValidId(commissionId);
+    }
+
+    // 16. wallet_deposits/{depositId}
+    match /wallet_deposits/{depositId} {
+      allow get, list: if isSignedIn() && (
+        existing().uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(depositId) &&
+                       isValidWalletDepositCreate(incoming()) &&
+                       (
+                         incoming().paymentMethod == 'Binance' ||
+                         existsAfter(/databases/$(database)/documents/used_trx_ids/$(incoming().trxId))
+                       );
+      allow update, delete: if isAdmin() && isValidId(depositId);
+    }
+
+    // 17. withdrawal_requests/{requestId} — NEVER deduct users/{uid}.walletBalanceBdt client-side
+    match /withdrawal_requests/{requestId} {
+      allow get, list: if isSignedIn() && (
+        existing().uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       isValidWithdrawalCreate(incoming());
+      allow update, delete: if isAdmin() && isValidId(requestId);
     }
   }
 }

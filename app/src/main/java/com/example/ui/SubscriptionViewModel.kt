@@ -57,6 +57,7 @@ class SubscriptionViewModel(
     password: String,
     confirmPassword: String,
     name: String = "",
+    referralCode: String = "",
   ) {
     if (_authFormState.value.isLoading) return
     if (DeviceSecurityHelper.isClonedEnvironment(context)) {
@@ -103,7 +104,7 @@ class SubscriptionViewModel(
       gatekeeper.clearForceLogoutReason()
       val result =
         if (isSignUp) {
-          gatekeeper.authRepository.signUpWithEmail(cleanEmail, password, cleanName)
+          gatekeeper.authRepository.signUpWithEmail(cleanEmail, password, cleanName, referralCode)
         } else {
           gatekeeper.authRepository.loginWithEmail(cleanEmail, password)
         }

@@ -113,12 +113,14 @@ data class DailyStatsRecord(
 enum class MainNavTab(val label: String) {
   DASHBOARD("Dashboard"),
   AUTOMATION("Automation"),
+  WALLET("Wallet"),
   STATS("Daily Stats"),
   SETTINGS("Proxy & Settings"),
 }
 
 enum class AutomationSubMode(val label: String) {
   LIVE_WEB("Live Web (2 Tabs)"),
+  SPLIT("Split Grid"),
   CONSOLE("Console (Logs)"),
 }
 

@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -62,6 +63,68 @@
             android:name="com.google.firebase.provider.FirebaseInitProvider"
             android:authorities="${applicationId}.firebaseinitprovider"
             tools:node="remove" />
+
+        <!-- 30 Isolated Multi-Process Clone Workers & Workspaces (:clone1..:clone30) -->
+        <service android:name=".service.CloneWorkerService1" android:process=":clone1" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity1" android:process=":clone1" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService2" android:process=":clone2" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity2" android:process=":clone2" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService3" android:process=":clone3" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity3" android:process=":clone3" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService4" android:process=":clone4" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity4" android:process=":clone4" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService5" android:process=":clone5" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity5" android:process=":clone5" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService6" android:process=":clone6" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity6" android:process=":clone6" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService7" android:process=":clone7" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity7" android:process=":clone7" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService8" android:process=":clone8" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity8" android:process=":clone8" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService9" android:process=":clone9" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity9" android:process=":clone9" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService10" android:process=":clone10" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity10" android:process=":clone10" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService11" android:process=":clone11" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity11" android:process=":clone11" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService12" android:process=":clone12" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity12" android:process=":clone12" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService13" android:process=":clone13" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity13" android:process=":clone13" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService14" android:process=":clone14" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity14" android:process=":clone14" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService15" android:process=":clone15" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity15" android:process=":clone15" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService16" android:process=":clone16" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity16" android:process=":clone16" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService17" android:process=":clone17" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity17" android:process=":clone17" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService18" android:process=":clone18" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity18" android:process=":clone18" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService19" android:process=":clone19" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity19" android:process=":clone19" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService20" android:process=":clone20" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity20" android:process=":clone20" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService21" android:process=":clone21" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity21" android:process=":clone21" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService22" android:process=":clone22" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity22" android:process=":clone22" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService23" android:process=":clone23" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity23" android:process=":clone23" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService24" android:process=":clone24" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity24" android:process=":clone24" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService25" android:process=":clone25" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity25" android:process=":clone25" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService26" android:process=":clone26" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity26" android:process=":clone26" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService27" android:process=":clone27" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity27" android:process=":clone27" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService28" android:process=":clone28" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity28" android:process=":clone28" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService29" android:process=":clone29" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity29" android:process=":clone29" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
+        <service android:name=".service.CloneWorkerService30" android:process=":clone30" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" android:exported="false" />
+        <activity android:name=".ui.CloneWorkspaceActivity30" android:process=":clone30" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:exported="false" android:theme="@style/Theme.MyApplication" />
     </application>
 
 </manifest>

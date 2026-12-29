@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
@@ -112,6 +113,9 @@ fun AutomationScreen(
   onSilenceCaptcha: () -> Unit,
   onResumeFromCaptcha: () -> Unit,
   onClearLogs: () -> Unit,
+  cloneStorage: com.example.data.CloneStorageRepository,
+  onStartMain: () -> Unit,
+  onStopMain: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   if (state.isFullscreenWeb) {
@@ -148,18 +152,27 @@ fun AutomationScreen(
             ) {
               Icon(
                 imageVector =
-                  if (mode == AutomationSubMode.LIVE_WEB) Icons.Filled.Web
-                  else Icons.Filled.Terminal,
+                  when (mode) {
+                    AutomationSubMode.LIVE_WEB -> Icons.Filled.Web
+                    AutomationSubMode.SPLIT -> Icons.Filled.GridView
+                    AutomationSubMode.CONSOLE -> Icons.Filled.Terminal
+                  },
                 contentDescription = null,
                 tint = if (selected) CyberTextPrimary else CyberTextSecondary,
                 modifier = Modifier.size(16.dp),
               )
-              Spacer(modifier = Modifier.width(6.dp))
+              Spacer(modifier = Modifier.width(5.dp))
               Text(
-                text = mode.label,
+                text =
+                  when (mode) {
+                    AutomationSubMode.LIVE_WEB -> "Live Web"
+                    AutomationSubMode.SPLIT -> "Split"
+                    AutomationSubMode.CONSOLE -> "Console"
+                  },
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 color = if (selected) CyberTextPrimary else CyberTextSecondary,
+                maxLines = 1,
               )
             }
           }
@@ -263,6 +276,16 @@ fun AutomationScreen(
             onOpenYouTubeHome = onOpenYouTubeHome,
             onToggleFullscreen = onToggleFullscreen,
             onResumeFromCaptcha = onResumeFromCaptcha,
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
+        AutomationSubMode.SPLIT -> {
+          com.example.ui.components.CloneSplitGridSection(
+            mainState = state,
+            storage = cloneStorage,
+            onOpenMainLiveWeb = { onSelectSubMode(AutomationSubMode.LIVE_WEB) },
+            onStartMain = onStartMain,
+            onStopMain = onStopMain,
             modifier = Modifier.fillMaxSize(),
           )
         }

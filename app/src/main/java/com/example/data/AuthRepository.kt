@@ -37,6 +37,14 @@ class AuthRepository(
   companion object {
     const val DEVICE_LOCK_DENIED_MESSAGE =
       "Access Denied: This email is permanently locked to another device. You cannot use it on this phone."
+
+    fun buildDefaultReferralCode(uid: String): String {
+      val suffix = uid.filter { it.isLetterOrDigit() }.take(6).uppercase()
+      return "AVS$suffix"
+    }
+
+    fun normalizeReferralCode(raw: String): String =
+      raw.trim().uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }
   }
 
   private val auth: FirebaseAuth by lazy {
@@ -69,12 +77,18 @@ class AuthRepository(
     awaitClose { auth.removeAuthStateListener(listener) }
   }
 
-  suspend fun signUpWithEmail(email: String, password: String, name: String = ""): Result<Unit> {
+  suspend fun signUpWithEmail(
+    email: String,
+    password: String,
+    name: String = "",
+    referralCode: String = "",
+  ): Result<Unit> {
     if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
       return Result.failure(SecurityException(DeviceSecurityHelper.CLONE_BLOCK_MESSAGE))
     }
     val cleanEmail = email.trim()
     val cleanName = name.trim()
+    val cleanRefCode = normalizeReferralCode(referralCode)
     if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
       return Result.failure(IllegalArgumentException("Enter a valid email address."))
     }
@@ -94,13 +108,58 @@ class AuthRepository(
       }
       val hardwareDeviceId = getPersistentDeviceId()
       val sessionToken = UUID.randomUUID().toString()
+      val myReferralCode = buildDefaultReferralCode(user.uid)
+
+      // Exact single-doc lookup ONLY (never query /users or list referral_codes)
+      var referrerUid: String? = null
+      var validReferredByCode: String? = null
+      if (cleanRefCode.isNotEmpty() && cleanRefCode != myReferralCode) {
+        val refDoc =
+          runCatching {
+            db.collection("referral_codes").document(cleanRefCode).get(Source.SERVER).awaitTask()
+          }.getOrNull()
+        if (refDoc != null && refDoc.exists()) {
+          val candidateUid = refDoc.getString("uid")?.trim().orEmpty()
+          if (candidateUid.isNotEmpty() && candidateUid != user.uid) {
+            referrerUid = candidateUid
+            validReferredByCode = cleanRefCode
+          }
+        }
+      }
+
       createLockedUserDocument(
         uid = user.uid,
         email = user.email ?: cleanEmail,
         hardwareDeviceId = hardwareDeviceId,
         sessionToken = sessionToken,
         name = cleanName,
+        myReferralCode = myReferralCode,
+        referredBy = referrerUid,
+        referredByCode = validReferredByCode,
       )
+
+      ensureReferralCodeRegistered(
+        uid = user.uid,
+        email = user.email ?: cleanEmail,
+        code = myReferralCode,
+      )
+
+      if (!referrerUid.isNullOrEmpty()) {
+        runCatching {
+          val refPayload =
+            hashMapOf<String, Any>(
+              "referrerUid" to referrerUid,
+              "referredUid" to user.uid,
+              "referredEmail" to (user.email ?: cleanEmail),
+              "createdAt" to FieldValue.serverTimestamp(),
+            )
+          if (!validReferredByCode.isNullOrEmpty()) {
+            refPayload["referredCode"] = validReferredByCode
+          }
+          db.collection("referrals").document(user.uid).set(refPayload).awaitTask()
+        }
+      }
+
       currentSessionToken = sessionToken
       val success = Result.success(Unit)
       bootstrapGate.complete(success)
@@ -190,12 +249,15 @@ class AuthRepository(
       val doc = docRef.get(Source.SERVER).awaitTask()
       if (!doc.exists()) {
         val sessionToken = UUID.randomUUID().toString()
+        val myReferralCode = buildDefaultReferralCode(uid)
         createLockedUserDocument(
           uid = uid,
           email = email.trim(),
           hardwareDeviceId = hardwareDeviceId,
           sessionToken = sessionToken,
+          myReferralCode = myReferralCode,
         )
+        ensureReferralCodeRegistered(uid = uid, email = email.trim(), code = myReferralCode)
         currentSessionToken = sessionToken
         return
       }
@@ -209,22 +271,44 @@ class AuthRepository(
         throw SecurityException(DEVICE_LOCK_DENIED_MESSAGE)
       }
 
+      val existingRefCode =
+        doc.getString("referralCode")?.trim()?.takeIf { it.isNotEmpty() }
+      val myReferralCode = existingRefCode ?: buildDefaultReferralCode(uid)
+
       val sessionToken = UUID.randomUUID().toString()
       val mergePayload =
-        mapOf(
+        mutableMapOf<String, Any>(
           "boundDeviceId" to (existingBoundDevice ?: hardwareDeviceId),
           "activeDeviceId" to hardwareDeviceId,
           "activeSessionToken" to sessionToken,
         )
+      if (existingRefCode == null) {
+        mergePayload["referralCode"] = myReferralCode
+      }
       try {
         docRef.set(mergePayload, SetOptions.merge()).awaitTask()
       } catch (e: FirebaseFirestoreException) {
         if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-          docRef.update(mapOf("activeDeviceId" to hardwareDeviceId)).awaitTask()
+          val legacyMerge =
+            mapOf(
+              "boundDeviceId" to (existingBoundDevice ?: hardwareDeviceId),
+              "activeDeviceId" to hardwareDeviceId,
+              "activeSessionToken" to sessionToken,
+            )
+          try {
+            docRef.set(legacyMerge, SetOptions.merge()).awaitTask()
+          } catch (e2: FirebaseFirestoreException) {
+            if (e2.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+              docRef.update(mapOf("activeDeviceId" to hardwareDeviceId)).awaitTask()
+            } else {
+              throw e2
+            }
+          }
         } else {
           throw e
         }
       }
+      ensureReferralCodeRegistered(uid = uid, email = email.trim(), code = myReferralCode)
       currentSessionToken = sessionToken
     } catch (e: CancellationException) {
       throw e
@@ -236,17 +320,38 @@ class AuthRepository(
     }
   }
 
+  private suspend fun ensureReferralCodeRegistered(
+    uid: String,
+    email: String,
+    code: String,
+  ) {
+    val cleanCode = normalizeReferralCode(code)
+    if (cleanCode.isEmpty() || uid.isBlank()) return
+    runCatching {
+      val payload =
+        mapOf(
+          "uid" to uid,
+          "code" to cleanCode,
+          "email" to email.trim(),
+        )
+      db.collection("referral_codes").document(cleanCode).set(payload, SetOptions.merge()).awaitTask()
+    }
+  }
+
   private suspend fun createLockedUserDocument(
     uid: String,
     email: String,
     hardwareDeviceId: String,
     sessionToken: String,
     name: String = "",
+    myReferralCode: String = buildDefaultReferralCode(uid),
+    referredBy: String? = null,
+    referredByCode: String? = null,
   ) {
     val docRef = db.collection("users").document(uid)
     val path = docRef.path
     val fullPayload =
-      mapOf(
+      mutableMapOf<String, Any?>(
         "email" to email.trim(),
         "boundDeviceId" to hardwareDeviceId,
         "activeDeviceId" to hardwareDeviceId,
@@ -254,23 +359,50 @@ class AuthRepository(
         "planType" to "none",
         "hasUsedTrial" to false,
         "expiresAt" to null,
+        "referralCode" to myReferralCode,
         "createdAt" to FieldValue.serverTimestamp(),
-      )
+      ).apply {
+        if (!referredBy.isNullOrBlank()) {
+          put("referredBy", referredBy)
+        }
+        if (!referredByCode.isNullOrBlank()) {
+          put("referredByCode", referredByCode)
+        }
+      }
     try {
       try {
         docRef.set(fullPayload).awaitTask()
       } catch (e: FirebaseFirestoreException) {
         if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-          val fallbackPayload =
+          val basePayload =
             mapOf(
               "email" to email.trim(),
+              "boundDeviceId" to hardwareDeviceId,
               "activeDeviceId" to hardwareDeviceId,
+              "activeSessionToken" to sessionToken,
               "planType" to "none",
               "hasUsedTrial" to false,
               "expiresAt" to null,
               "createdAt" to FieldValue.serverTimestamp(),
             )
-          docRef.set(fallbackPayload).awaitTask()
+          try {
+            docRef.set(basePayload).awaitTask()
+          } catch (e2: FirebaseFirestoreException) {
+            if (e2.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+              val fallbackPayload =
+                mapOf(
+                  "email" to email.trim(),
+                  "activeDeviceId" to hardwareDeviceId,
+                  "planType" to "none",
+                  "hasUsedTrial" to false,
+                  "expiresAt" to null,
+                  "createdAt" to FieldValue.serverTimestamp(),
+                )
+              docRef.set(fallbackPayload).awaitTask()
+            } else {
+              throw e2
+            }
+          }
         } else {
           throw e
         }

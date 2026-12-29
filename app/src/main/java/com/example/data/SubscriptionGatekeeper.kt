@@ -871,6 +871,7 @@ class SubscriptionGatekeeper(
           livePackage = livePkg,
           senderBinanceId = senderBinanceId,
           screenshotBase64 = screenshotBase64,
+          referredBy = _gateState.value.userProfile?.referredBy,
         )
       _gateState.update { state ->
         state.copy(

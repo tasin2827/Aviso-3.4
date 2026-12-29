@@ -81,6 +81,12 @@ data class UserProfile(
   val updatedAt: Timestamp? = null,
   val durationDays: Int? = null,
   val subscriptionStatus: String? = null,
+  val referralCode: String? = null,
+  val referredBy: String? = null,
+  val referredByCode: String? = null,
+  val walletBalanceBdt: Double = 0.0,
+  val totalReferralEarningsBdt: Double = 0.0,
+  val totalReferrals: Long = 0L,
 )
 
 @Keep
@@ -106,6 +112,8 @@ data class PaymentRequest(
   val approvedAt: Timestamp? = null,
   val updatedAt: Timestamp? = null,
   val expiresAt: Timestamp? = null,
+  val referredBy: String? = null,
+  val commissionPercent: Double? = null,
   @ServerTimestamp val createdAt: Timestamp? = null,
 )
 

@@ -275,6 +275,17 @@ class SubscriptionRepository(
         updatedAt = updatedTs,
         durationDays = durationDays,
         subscriptionStatus = rawStatus,
+        referralCode = extractString(findFieldAny(data, "referralCode", "referral_code")),
+        referredBy = extractString(findFieldAny(data, "referredBy", "referred_by")),
+        referredByCode = extractString(findFieldAny(data, "referredByCode", "referred_by_code")),
+        walletBalanceBdt =
+          extractNonNegativeDouble(findFieldAny(data, "walletBalanceBdt", "wallet_balance_bdt", "walletBalance", "wallet_balance")) ?: 0.0,
+        totalReferralEarningsBdt =
+          extractNonNegativeDouble(findFieldAny(data, "totalReferralEarningsBdt", "total_referral_earnings_bdt", "referralEarnings")) ?: 0.0,
+        totalReferrals =
+          (findFieldAny(data, "totalReferrals", "total_referrals") as? Number)?.toLong()
+            ?: extractNonNegativeInt(findFieldAny(data, "totalReferrals", "total_referrals"))?.toLong()
+            ?: 0L,
       )
     } catch (_: Exception) {
       snapshot.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -493,6 +504,18 @@ class SubscriptionRepository(
         val clean = raw.trim().replace("$", "").replace(",", "")
         clean.toDoubleOrNull()?.takeIf { it > 0.0 && it.isFinite() }
           ?: Regex("\\d+(?:\\.\\d+)?").find(clean)?.value?.toDoubleOrNull()?.takeIf { it > 0.0 && it.isFinite() }
+      }
+      else -> null
+    }
+  }
+
+  private fun extractNonNegativeDouble(raw: Any?): Double? {
+    return when (raw) {
+      is Number -> raw.toDouble().takeIf { it >= 0.0 && it.isFinite() }
+      is String -> {
+        val clean = raw.trim().replace("$", "").replace("৳", "").replace(",", "").replace("%", "")
+        clean.toDoubleOrNull()?.takeIf { it >= 0.0 && it.isFinite() }
+          ?: Regex("\\d+(?:\\.\\d+)?").find(clean)?.value?.toDoubleOrNull()?.takeIf { it >= 0.0 && it.isFinite() }
       }
       else -> null
     }
@@ -2237,6 +2260,7 @@ class SubscriptionRepository(
     livePackage: SubscriptionPackageConfig? = null,
     senderBinanceId: String = "",
     screenshotBase64: String = "",
+    referredBy: String? = null,
   ): Result<Unit> {
     val cleanPackageType = packageType.trim()
     if (!Regex("^[a-zA-Z0-9_\\-]{1,128}$").matches(cleanPackageType) || cleanPackageType.equals("none", true)) {
@@ -2297,11 +2321,30 @@ class SubscriptionRepository(
 
       val requestRef = db.collection("payment_requests").document()
 
+      // Resolve live referral commissionPercent from app_config/referral_settings (fallback settings/referral)
+      val liveCommissionPercent: Double? =
+        runCatching {
+          val doc1 = runCatching {
+            db.collection("app_config").document("referral_settings").get(Source.SERVER).awaitTask()
+          }.getOrNull()
+          val doc2 = if (doc1 == null || !doc1.exists()) {
+            runCatching { db.collection("settings").document("referral").get(Source.SERVER).awaitTask() }.getOrNull()
+          } else null
+          val targetDoc = if (doc1 != null && doc1.exists()) doc1 else doc2
+          val data = targetDoc?.data.orEmpty()
+          extractNonNegativeDouble(
+            findFieldAny(data, "commissionPercent", "commission_percent", "referralPercent", "percent", "commission"),
+          )?.coerceIn(0.0, 100.0)
+        }.getOrNull()
+
+      val cleanReferredBy =
+        referredBy?.trim()?.takeIf { it.isNotEmpty() && it != uid && Regex("^[a-zA-Z0-9_\\-]{1,128}$").matches(it) }
+
       if (isBinance) {
         val receiverId =
           serverPackages?.binancePayId?.takeIf { it.isNotBlank() } ?: AppConfig.BINANCE_PAY_ID
-        requestRef.set(
-          mapOf(
+        val baseBinanceMap =
+          mutableMapOf<String, Any>(
             "uid" to uid,
             "userEmail" to userEmail.trim(),
             "packageType" to targetPackageKey,
@@ -2316,42 +2359,72 @@ class SubscriptionRepository(
             "screenshotBase64" to cleanScreenshot,
             "status" to "pending",
             "createdAt" to FieldValue.serverTimestamp(),
-          ),
-        ).awaitTask()
+          )
+        val fullBinanceMap = HashMap(baseBinanceMap).apply {
+          if (cleanReferredBy != null) put("referredBy", cleanReferredBy)
+          if (liveCommissionPercent != null) put("commissionPercent", liveCommissionPercent)
+        }
+        try {
+          requestRef.set(fullBinanceMap).awaitTask()
+        } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+          if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+            fullBinanceMap.size != baseBinanceMap.size
+          ) {
+            requestRef.set(baseBinanceMap).awaitTask()
+          } else {
+            throw e
+          }
+        }
       } else {
         val usedTrxRef = db.collection("used_trx_ids").document(normalizedTrx)
-        db.runTransaction { tx ->
-          val usedSnap = tx.get(usedTrxRef)
-          if (usedSnap.exists()) {
-            throw IllegalStateException("This Transaction ID has already been submitted.")
+        val baseMfsMap =
+          mutableMapOf<String, Any>(
+            "uid" to uid,
+            "userEmail" to userEmail.trim(),
+            "packageType" to targetPackageKey,
+            "amount" to amount,
+            "amountBdt" to amount,
+            "amountUsd" to amountUsd,
+            "amountCents" to amountCents,
+            "durationDays" to durationDays,
+            "paymentMethod" to paymentMethod.label,
+            "senderNumber" to normalizedPhone,
+            "trxId" to normalizedTrx,
+            "status" to "pending",
+            "createdAt" to FieldValue.serverTimestamp(),
+          )
+        val fullMfsMap = HashMap(baseMfsMap).apply {
+          if (cleanReferredBy != null) put("referredBy", cleanReferredBy)
+          if (liveCommissionPercent != null) put("commissionPercent", liveCommissionPercent)
+        }
+        val submitMfs: suspend (Map<String, Any>) -> Unit = { payload ->
+          db.runTransaction { tx ->
+            val usedSnap = tx.get(usedTrxRef)
+            if (usedSnap.exists()) {
+              throw IllegalStateException("This Transaction ID has already been submitted.")
+            }
+            tx.set(
+              usedTrxRef,
+              mapOf(
+                "uid" to uid,
+                "createdAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+            tx.set(requestRef, payload)
+            null
+          }.awaitTask()
+        }
+        try {
+          submitMfs(fullMfsMap)
+        } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+          if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+            fullMfsMap.size != baseMfsMap.size
+          ) {
+            submitMfs(baseMfsMap)
+          } else {
+            throw e
           }
-          tx.set(
-            usedTrxRef,
-            mapOf(
-              "uid" to uid,
-              "createdAt" to FieldValue.serverTimestamp(),
-            ),
-          )
-          tx.set(
-            requestRef,
-            mapOf(
-              "uid" to uid,
-              "userEmail" to userEmail.trim(),
-              "packageType" to targetPackageKey,
-              "amount" to amount,
-              "amountBdt" to amount,
-              "amountUsd" to amountUsd,
-              "amountCents" to amountCents,
-              "durationDays" to durationDays,
-              "paymentMethod" to paymentMethod.label,
-              "senderNumber" to normalizedPhone,
-              "trxId" to normalizedTrx,
-              "status" to "pending",
-              "createdAt" to FieldValue.serverTimestamp(),
-            ),
-          )
-          null
-        }.awaitTask()
+        }
       }
 
       Result.success(Unit)

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.GppBad
@@ -134,13 +135,20 @@ fun AuthScreen(
   forceLogoutReason: String?,
   onToggleMode: (Boolean) -> Unit,
   onForgotPassword: (email: String) -> Unit,
-  onSubmit: (name: String, email: String, password: String, confirmPassword: String) -> Unit,
+  onSubmit: (
+    name: String,
+    email: String,
+    password: String,
+    confirmPassword: String,
+    referralCode: String,
+  ) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   var name by remember { mutableStateOf("") }
   var email by remember { mutableStateOf("") }
   var password by remember { mutableStateOf("") }
   var confirmPassword by remember { mutableStateOf("") }
+  var referralCode by remember { mutableStateOf("") }
   var passwordVisible by remember { mutableStateOf(false) }
   var confirmPasswordVisible by remember { mutableStateOf(false) }
 
@@ -385,6 +393,22 @@ fun AuthScreen(
               shape = RoundedCornerShape(14.dp),
               modifier = Modifier.fillMaxWidth().testTag("auth_confirm_password_input"),
             )
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedTextField(
+              value = referralCode,
+              onValueChange = { referralCode = it.uppercase() },
+              label = { Text("Referral Code (Optional)") },
+              placeholder = { Text("e.g. AVS1A2B3C") },
+              leadingIcon = {
+                Icon(Icons.Filled.CardGiftcard, contentDescription = null, tint = CyberAccent)
+              },
+              singleLine = true,
+              keyboardOptions =
+                KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done),
+              colors = fieldColors,
+              shape = RoundedCornerShape(14.dp),
+              modifier = Modifier.fillMaxWidth().testTag("auth_referral_code_input"),
+            )
           }
         }
 
@@ -436,7 +460,7 @@ fun AuthScreen(
         ShimmerGradientButton(
           onClick = {
             if (!formState.isLoading) {
-              onSubmit(name, email, password, confirmPassword)
+              onSubmit(name, email, password, confirmPassword, referralCode)
             }
           },
           enabled = !formState.isLoading,

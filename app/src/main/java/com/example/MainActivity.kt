@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Dashboard
@@ -97,6 +98,7 @@ import com.example.security.DeviceSecurityHelper
 import com.example.service.AutomationForegroundService
 import com.example.ui.MainViewModel
 import com.example.ui.SubscriptionViewModel
+import com.example.ui.WalletViewModel
 import com.example.ui.components.CyberAppBackground
 import com.example.ui.components.ShimmerGradientButton
 import com.example.ui.screens.AuthScreen
@@ -106,6 +108,7 @@ import com.example.ui.screens.DailyStatsScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ProxySettingsScreen
 import com.example.ui.screens.SubscriptionScreen
+import com.example.ui.screens.WalletScreen
 import com.example.ui.theme.CyberAccent
 import com.example.ui.theme.CyberAmber
 import com.example.ui.theme.CyberLavenderBorder
@@ -122,6 +125,7 @@ import com.example.ui.theme.MyApplicationTheme
 class MainActivity : ComponentActivity() {
   private lateinit var viewModel: MainViewModel
   private lateinit var subscriptionViewModel: SubscriptionViewModel
+  private lateinit var walletViewModel: WalletViewModel
 
   private var isCloneBlocked by mutableStateOf(false)
   private var isOverlayGranted by mutableStateOf(true)
@@ -143,6 +147,15 @@ class MainActivity : ComponentActivity() {
           }
         }
       )[SubscriptionViewModel::class.java]
+      walletViewModel = ViewModelProvider(
+        this,
+        viewModelFactory {
+          initializer {
+            val app = checkNotNull(this[APPLICATION_KEY]) as AvisoPulseApp
+            WalletViewModel(app.container.walletRepository, app.container.subscriptionGatekeeper)
+          }
+        }
+      )[WalletViewModel::class.java]
 
       if (isCloneBlocked) {
         AutomationForegroundService.stop(this, "MainActivity onCreate: cloned environment blocked")
@@ -156,6 +169,7 @@ class MainActivity : ComponentActivity() {
             AppGatekeeperHost(
               mainViewModel = viewModel,
               subscriptionViewModel = subscriptionViewModel,
+              walletViewModel = walletViewModel,
               isOverlayGranted = isOverlayGranted,
               isBatteryIgnored = isBatteryIgnored,
             )
@@ -251,6 +265,7 @@ private enum class GateUiPhase {
 private fun AppGatekeeperHost(
   mainViewModel: MainViewModel,
   subscriptionViewModel: SubscriptionViewModel,
+  walletViewModel: WalletViewModel,
   isOverlayGranted: Boolean,
   isBatteryIgnored: Boolean,
 ) {
@@ -296,8 +311,8 @@ private fun AppGatekeeperHost(
           forceLogoutReason = gateState.forceLogoutReason,
           onToggleMode = subscriptionViewModel::setAuthMode,
           onForgotPassword = { email -> subscriptionViewModel.sendPasswordReset(context, email) },
-          onSubmit = { name, email, password, confirmPassword ->
-            subscriptionViewModel.submitEmailAuth(context, email, password, confirmPassword, name)
+          onSubmit = { name, email, password, confirmPassword, referralCode ->
+            subscriptionViewModel.submitEmailAuth(context, email, password, confirmPassword, name, referralCode)
           },
         )
       }
@@ -353,6 +368,7 @@ private fun AppGatekeeperHost(
                   )
                 AvisoPulseRoot(
                   viewModel = mainViewModel,
+                  walletViewModel = walletViewModel,
                   planStatusText = planText,
                   isOverlayGranted = isOverlayGranted,
                   isBatteryIgnored = isBatteryIgnored,
@@ -375,6 +391,7 @@ private fun AppGatekeeperHost(
 @Composable
 private fun AvisoPulseRoot(
   viewModel: MainViewModel,
+  walletViewModel: WalletViewModel,
   planStatusText: String,
   isOverlayGranted: Boolean,
   isBatteryIgnored: Boolean,
@@ -452,6 +469,7 @@ private fun AvisoPulseRoot(
     mapOf(
       MainNavTab.DASHBOARD to Icons.Filled.Dashboard,
       MainNavTab.AUTOMATION to Icons.Filled.Public,
+      MainNavTab.WALLET to Icons.Filled.AccountBalanceWallet,
       MainNavTab.STATS to Icons.Filled.Analytics,
       MainNavTab.SETTINGS to Icons.Filled.Tune,
     )
@@ -501,6 +519,7 @@ private fun AvisoPulseRoot(
                 selectedTab = selectedTab,
                 state = state,
                 viewModel = viewModel,
+                walletViewModel = walletViewModel,
                 planStatusText = planStatusText,
                 isOverlayGranted = isOverlayGranted,
                 isBatteryIgnored = isBatteryIgnored,
@@ -531,6 +550,7 @@ private fun AvisoPulseRoot(
             selectedTab = selectedTab,
             state = state,
             viewModel = viewModel,
+            walletViewModel = walletViewModel,
             planStatusText = planStatusText,
             isOverlayGranted = isOverlayGranted,
             isBatteryIgnored = isBatteryIgnored,
@@ -630,17 +650,19 @@ private fun CyberBottomNavBar(
       modifier =
         Modifier.fillMaxWidth()
           .windowInsetsPadding(WindowInsets.navigationBars)
-          .padding(horizontal = 10.dp, vertical = 8.dp),
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
+          .padding(horizontal = 6.dp, vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       MainNavTab.entries.forEach { tab ->
         val selected = selectedTab == tab
         val label =
           when (tab) {
-            MainNavTab.SETTINGS -> "Proxy"
+            MainNavTab.DASHBOARD -> "Home"
+            MainNavTab.AUTOMATION -> "Auto"
+            MainNavTab.WALLET -> "Wallet"
             MainNavTab.STATS -> "Stats"
-            else -> tab.label
+            MainNavTab.SETTINGS -> "Proxy"
           }
         val contentColor by
           animateColorAsState(
@@ -707,6 +729,7 @@ private fun ScreenHost(
   selectedTab: MainNavTab,
   state: com.example.model.AutomationUiState,
   viewModel: MainViewModel,
+  walletViewModel: WalletViewModel,
   planStatusText: String,
   isOverlayGranted: Boolean,
   isBatteryIgnored: Boolean,
@@ -760,6 +783,7 @@ private fun ScreenHost(
         }
       }
       MainNavTab.AUTOMATION -> {
+        val app = context.applicationContext as AvisoPulseApp
         AutomationScreen(
           state = state,
           webViewManager = viewModel.webViewManager,
@@ -774,6 +798,24 @@ private fun ScreenHost(
           onSilenceCaptcha = viewModel::silenceCaptchaAlert,
           onResumeFromCaptcha = viewModel::resumeFromCaptcha,
           onClearLogs = viewModel::clearLogs,
+          cloneStorage = app.container.cloneStorageRepository,
+          onStartMain = onStartEngine,
+          onStopMain = {
+            AutomationForegroundService.stop(
+              context = context,
+              reason = "Split Grid: user stopped Main",
+            )
+          },
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+      MainNavTab.WALLET -> {
+        val walletState by walletViewModel.uiState.collectAsStateWithLifecycle()
+        WalletScreen(
+          state = walletState,
+          onSubmitDeposit = walletViewModel::submitDeposit,
+          onSubmitWithdrawal = walletViewModel::submitWithdrawal,
+          onConsumeSnackbar = walletViewModel::consumeSnackbar,
           modifier = Modifier.fillMaxSize(),
         )
       }
