@@ -94,7 +94,6 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.SubscriptionGatekeeper
 import com.example.model.AuthGateState
 import com.example.model.MainNavTab
-import com.example.security.DeviceSecurityHelper
 import com.example.service.AutomationForegroundService
 import com.example.ui.MainViewModel
 import com.example.ui.SubscriptionViewModel
@@ -103,7 +102,6 @@ import com.example.ui.components.CyberAppBackground
 import com.example.ui.components.ShimmerGradientButton
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.AutomationScreen
-import com.example.ui.screens.CloneBlockedScreen
 import com.example.ui.screens.DailyStatsScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ProxySettingsScreen
@@ -127,14 +125,12 @@ class MainActivity : ComponentActivity() {
   private lateinit var subscriptionViewModel: SubscriptionViewModel
   private lateinit var walletViewModel: WalletViewModel
 
-  private var isCloneBlocked by mutableStateOf(false)
   private var isOverlayGranted by mutableStateOf(true)
   private var isBatteryIgnored by mutableStateOf(true)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
-    isCloneBlocked = DeviceSecurityHelper.isClonedEnvironment(this)
     refreshBackgroundPermissions()
     try {
       viewModel = ViewModelProvider(this)[MainViewModel::class.java]
@@ -157,23 +153,15 @@ class MainActivity : ComponentActivity() {
         }
       )[WalletViewModel::class.java]
 
-      if (isCloneBlocked) {
-        AutomationForegroundService.stop(this, "MainActivity onCreate: cloned environment blocked")
-      }
-
       setContent {
         MyApplicationTheme {
-          if (isCloneBlocked) {
-            CloneBlockedScreen()
-          } else {
-            AppGatekeeperHost(
-              mainViewModel = viewModel,
-              subscriptionViewModel = subscriptionViewModel,
-              walletViewModel = walletViewModel,
-              isOverlayGranted = isOverlayGranted,
-              isBatteryIgnored = isBatteryIgnored,
-            )
-          }
+          AppGatekeeperHost(
+            mainViewModel = viewModel,
+            subscriptionViewModel = subscriptionViewModel,
+            walletViewModel = walletViewModel,
+            isOverlayGranted = isOverlayGranted,
+            isBatteryIgnored = isBatteryIgnored,
+          )
         }
       }
     } catch (e: Throwable) {
@@ -213,11 +201,6 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     refreshBackgroundPermissions()
-    if (DeviceSecurityHelper.isClonedEnvironment(this)) {
-      isCloneBlocked = true
-      AutomationForegroundService.stop(this, "MainActivity onResume: cloned environment blocked")
-      return
-    }
     if (::viewModel.isInitialized) {
       viewModel.refreshBatteryOptimizationStatus()
     }

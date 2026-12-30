@@ -83,9 +83,6 @@ class AuthRepository(
     name: String = "",
     referralCode: String = "",
   ): Result<Unit> {
-    if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
-      return Result.failure(SecurityException(DeviceSecurityHelper.CLONE_BLOCK_MESSAGE))
-    }
     val cleanEmail = email.trim()
     val cleanName = name.trim()
     val cleanRefCode = normalizeReferralCode(referralCode)
@@ -181,9 +178,6 @@ class AuthRepository(
   }
 
   suspend fun loginWithEmail(email: String, password: String): Result<Unit> {
-    if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
-      return Result.failure(SecurityException(DeviceSecurityHelper.CLONE_BLOCK_MESSAGE))
-    }
     val cleanEmail = email.trim()
     if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
       return Result.failure(IllegalArgumentException("Enter a valid email address."))
@@ -221,9 +215,6 @@ class AuthRepository(
   }
 
   suspend fun sendPasswordReset(email: String): Result<Unit> {
-    if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
-      return Result.failure(SecurityException(DeviceSecurityHelper.CLONE_BLOCK_MESSAGE))
-    }
     val cleanEmail = email.trim()
     if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
       return Result.failure(IllegalArgumentException("Enter a valid email address first."))
@@ -239,9 +230,6 @@ class AuthRepository(
   }
 
   suspend fun verifyStrictDeviceLockAndUpdateSession(uid: String, email: String) {
-    if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
-      throw SecurityException(DeviceSecurityHelper.CLONE_BLOCK_MESSAGE)
-    }
     val hardwareDeviceId = getPersistentDeviceId()
     val docRef = db.collection("users").document(uid)
     val path = docRef.path

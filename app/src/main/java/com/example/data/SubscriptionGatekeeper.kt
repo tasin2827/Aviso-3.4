@@ -10,7 +10,6 @@ import com.example.model.PaymentStatus
 import com.example.model.PlanType
 import com.example.model.SubscriptionGateState
 import com.example.model.UserProfile
-import com.example.security.DeviceSecurityHelper
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -109,16 +108,6 @@ class SubscriptionGatekeeper(
 
     userListenerJob =
       scope.launch {
-        if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
-          val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
-          onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.startUserSession: $reason")
-          onStopEngineDueToDeviceKick?.invoke(reason)
-          _gateState.update {
-            it.copy(isLoading = false, isPlanActive = false, forceLogoutReason = reason)
-          }
-          authRepository.signOut()
-          return@launch
-        }
         var deviceCheckFailure: Throwable? = null
         withContext(Dispatchers.IO) {
           try {
@@ -260,20 +249,6 @@ class SubscriptionGatekeeper(
   }
 
   private suspend fun handleProfileSnapshot(uid: String, profile: UserProfile?) {
-    if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
-      val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
-      onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.handleProfileSnapshot: $reason")
-      onStopEngineDueToDeviceKick?.invoke(reason)
-      _gateState.update {
-        it.copy(
-          isLoading = false,
-          isPlanActive = false,
-          forceLogoutReason = reason,
-        )
-      }
-      authRepository.signOut()
-      return
-    }
     val effectiveBoundDevice =
       profile?.boundDeviceId?.takeIf { it.isNotBlank() }
         ?: profile?.activeDeviceId?.takeIf { it.isNotBlank() }
@@ -589,15 +564,6 @@ class SubscriptionGatekeeper(
               }
             }
             recomputePlanWindow()
-
-            if (DeviceSecurityHelper.isClonedEnvironment(appContext)) {
-              val reason = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE
-              onLogDiagnostic?.invoke("[ENGINE STOP REASON] SubscriptionGatekeeper.startServiceMonitoring: $reason")
-              onStopEngineDueToDeviceKick?.invoke(reason)
-              _gateState.update { it.copy(forceLogoutReason = reason, isPlanActive = false) }
-              authRepository.signOut()
-              break
-            }
 
             val cur = _gateState.value
             val profile = cur.userProfile

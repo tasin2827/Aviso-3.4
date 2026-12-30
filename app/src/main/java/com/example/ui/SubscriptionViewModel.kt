@@ -7,7 +7,6 @@ import com.example.data.SubscriptionGatekeeper
 import com.example.model.AuthGateState
 import com.example.model.PaymentMethod
 import com.example.model.SubscriptionGateState
-import com.example.security.DeviceSecurityHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,16 +59,6 @@ class SubscriptionViewModel(
     referralCode: String = "",
   ) {
     if (_authFormState.value.isLoading) return
-    if (DeviceSecurityHelper.isClonedEnvironment(context)) {
-      _authFormState.update {
-        it.copy(
-          isLoading = false,
-          errorMessage = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE,
-          successMessage = null,
-        )
-      }
-      return
-    }
 
     val isSignUp = _authFormState.value.isSignUpMode
     val cleanName = name.trim()
@@ -119,16 +108,6 @@ class SubscriptionViewModel(
 
   fun sendPasswordReset(context: Context, email: String) {
     if (_authFormState.value.isLoading) return
-    if (DeviceSecurityHelper.isClonedEnvironment(context)) {
-      _authFormState.update {
-        it.copy(
-          isLoading = false,
-          errorMessage = DeviceSecurityHelper.CLONE_BLOCK_MESSAGE,
-          successMessage = null,
-        )
-      }
-      return
-    }
 
     val cleanEmail = email.trim()
     if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
