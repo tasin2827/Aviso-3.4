@@ -45,6 +45,7 @@ import com.example.model.AutomationUiState
 import com.example.model.EngineStatus
 import com.example.model.LogLevel
 import java.util.Locale
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,7 +60,17 @@ class AutomationForegroundService : Service() {
   private var wakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private lateinit var notificationManager: NotificationManager
-  private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+  private val serviceExceptionHandler =
+    CoroutineExceptionHandler { _, throwable ->
+      runCatching {
+        engine.log(
+          LogLevel.WARN,
+          "Service coroutine recovered: ${throwable.message ?: throwable.javaClass.simpleName}",
+        )
+      }
+    }
+  private val serviceScope =
+    CoroutineScope(Dispatchers.Default + SupervisorJob() + serviceExceptionHandler)
 
   @Volatile private var isExplicitStop = false
   @Volatile private var lastNotificationMs: Long = 0L
@@ -281,6 +292,10 @@ class AutomationForegroundService : Service() {
         lastNotificationMs = System.currentTimeMillis()
         startForegroundCompat(resumeNotification)
         attachCallbacks()
+        if (!webViewManager.isUiHostAttached()) {
+          webViewManager.setAppInBackground(true)
+          attachServiceOverlay()
+        }
         if (engine.isSessionActive()) {
           gatekeeper.startServiceMonitoring()
           val surfMode = engine.uiState.value.settings.taskMode == AutomationTaskMode.SURFING
@@ -327,6 +342,10 @@ class AutomationForegroundService : Service() {
         if ((cfg.surfEnabled || isSurfMode) && !surfingEngine.isSurfRunning()) {
           surfingEngine.startSurfing(resetCounters = false)
         }
+        if (!webViewManager.isUiHostAttached()) {
+          webViewManager.setAppInBackground(true)
+          attachServiceOverlay()
+        }
         ensureServiceProxyActive()
         startWebViewHeartbeat()
         startSurfSupervisor()
@@ -336,6 +355,10 @@ class AutomationForegroundService : Service() {
         gatekeeper.startServiceMonitoring()
         if (!engine.isSessionActive()) {
           engine.startAutomation()
+        }
+        if (!webViewManager.isUiHostAttached()) {
+          webViewManager.setAppInBackground(true)
+          attachServiceOverlay()
         }
         ensureServiceProxyActive()
         startWebViewHeartbeat()
@@ -597,16 +620,20 @@ class AutomationForegroundService : Service() {
   }
 
   private fun resolveFullScreenViewportPx(wm: WindowManager): Pair<Int, Int> {
+    val rawW: Int
+    val rawH: Int
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
       val bounds = wm.currentWindowMetrics.bounds
-      return bounds.width().coerceAtLeast(1080) to bounds.height().coerceAtLeast(1920)
+      rawW = bounds.width().coerceAtLeast(1080)
+      rawH = bounds.height().coerceAtLeast(1920)
+    } else {
+      val dm = DisplayMetrics()
+      @Suppress("DEPRECATION")
+      wm.defaultDisplay?.getRealMetrics(dm)
+      rawW = dm.widthPixels.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1080)
+      rawH = dm.heightPixels.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1920)
     }
-    val dm = DisplayMetrics()
-    @Suppress("DEPRECATION")
-    wm.defaultDisplay?.getRealMetrics(dm)
-    val w = dm.widthPixels.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1080)
-    val h = dm.heightPixels.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1920)
-    return w to h
+    return minOf(rawW, rawH) to maxOf(rawW, rawH)
   }
 
   private fun startSurfSupervisor() {

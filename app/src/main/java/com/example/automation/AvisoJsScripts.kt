@@ -379,29 +379,62 @@ object AvisoJsScripts {
         }
         var watchSubCount = 0;
         var watchDiag = '';
-        var visibleWatchSubEls = [];
+        var rawWatchRows = [];
+        var secRegex = /(\d+)\s*(?:сек|sec)/i;
+
+        // Bottom-Up Watch Video Finder: walk up 1..5 parent levels from visible
+        // "просмотр видеоролика" / "watch the video" to the smallest row (tr/div, 24px-240px)
         var subScan = document.querySelectorAll('span, div, p, small');
         for (var ws = 0; ws < subScan.length; ws++) {
           var wse = subScan[ws];
           var wsRaw = (wse.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (wsRaw === 'просмотр видеоролика' || wsRaw === 'watch the video') {
-            if (isVis(wse)) {
-              watchSubCount++;
-              visibleWatchSubEls.push(wse);
-              if (!watchDiag && watchSubCount === 1) {
-                var pTr = wse.closest ? wse.closest('tr, [id^="ads_"], [id^="ads-"]') : null;
-                if (pTr) {
-                  var pRect = pTr.getBoundingClientRect();
-                  watchDiag = pTr.tagName + '#' + (pTr.id || '') + ':len=' + (pTr.innerText || '').length + ':raw=' + (pTr.textContent || '').length + ':w=' + Math.round(pRect.width) + ':h=' + Math.round(pRect.height) + ':sec=' + parseTaskTimerSec(pTr.innerText || '');
-                } else {
-                  watchDiag = 'no-tr-parent';
+          if (wsRaw !== 'просмотр видеоролика' && wsRaw !== 'watch the video') continue;
+          if (!isVis(wse)) continue;
+          watchSubCount++;
+          var cur = wse.parentElement;
+          var bestRow = null;
+          var bestArea = 999999999;
+          for (var hop = 1; hop <= 5 && cur && cur !== document.body; hop++) {
+            var tag = cur.tagName;
+            if ((tag === 'TR' || tag === 'DIV') && !isExcludedRow(cur)) {
+              var cRect = cur.getBoundingClientRect();
+              if (cRect.height >= 24 && cRect.height <= 240 && cRect.width >= 100) {
+                var cTxt = (cur.innerText || '').trim();
+                if (cTxt && cTxt.length <= 1400 && secRegex.test(cTxt)) {
+                  var cLow = cTxt.toLowerCase();
+                  var hasExcluded =
+                    /осталось|left:/i.test(cLow) ||
+                    cLow.indexOf('отказаться') >= 0 ||
+                    cLow.indexOf('refuse') >= 0 ||
+                    cLow.indexOf('задача выполнена') >= 0 ||
+                    cLow.indexOf('task completed') >= 0 ||
+                    cLow.indexOf('поставить лайк') >= 0 ||
+                    cLow.indexOf('like it') >= 0 ||
+                    cLow.indexOf('put like') >= 0 ||
+                    cLow.indexOf('подписаться') >= 0 ||
+                    cLow.indexOf('subscribe') >= 0 ||
+                    hasVisibleNodeText(cur, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'подождите', 'please wait', 'продолжить просмотр', 'continue watching', 'приступить к выполнению', 'начать выполнение']);
+                  if (!hasExcluded && countTaskSubNodes(cur) <= 1) {
+                    var area = cRect.width * cRect.height;
+                    if (area < bestArea) {
+                      bestArea = area;
+                      bestRow = cur;
+                    }
+                    if (tag === 'TR') break;
+                  }
                 }
               }
             }
+            cur = cur.parentElement;
+          }
+          if (bestRow && rawWatchRows.indexOf(bestRow) < 0) {
+            rawWatchRows.push(bestRow);
+          } else if (!watchDiag && watchSubCount === 1) {
+            var pTr = wse.closest ? wse.closest('tr, [id^="ads_"], [id^="ads-"]') : null;
+            watchDiag = pTr ? (pTr.tagName + '#' + (pTr.id || '') + ':h=' + Math.round(pTr.getBoundingClientRect().height)) : 'no-tr-parent';
           }
         }
 
-        var rawWatchRows = [];
         var rawLikeRows = [];
         var allContainers = document.querySelectorAll('tr, div');
         for (var r = 0; r < allContainers.length; r++) {
@@ -424,16 +457,12 @@ object AvisoJsScripts {
             rawRowLow.indexOf('отказаться от выполнения') >= 0 ||
             rawRowLow.indexOf('refuse to perform') >= 0;
 
-          var mayBeTask =
-            rawRowLow.indexOf('просмотр видеоролика') >= 0 ||
-            rawRowLow.indexOf('watch the video') >= 0 ||
-            rawRowLow.indexOf('просмотр видео') >= 0 ||
-            rawRowLow.indexOf('watch video') >= 0 ||
+          var mayBeLike =
             rawRowLow.indexOf('поставить лайк') >= 0 ||
             rawRowLow.indexOf('like it') >= 0 ||
             rawRowLow.indexOf('put like') >= 0;
 
-          if (!mayBeActive && !mayBeTask) continue;
+          if (!mayBeActive && !mayBeLike) continue;
           if (isExcludedRow(row)) continue;
           var rText = (row.innerText || '').trim();
           if (!rText || rText.length > 1400) continue;
@@ -484,7 +513,6 @@ object AvisoJsScripts {
             continue;
           }
 
-          // Inspect exact subtitle nodes inside row BEFORE text-phrase exclusions (so video titles containing 'Subscribe to...' aren't skipped)
           var hasWatchSubNode = false;
           var hasLikeSubNode = false;
           var taskSubCount = 0;
@@ -500,50 +528,12 @@ object AvisoJsScripts {
             }
           }
           if (row.tagName === 'DIV' && taskSubCount > 1) continue;
-          if (!hasWatchSubNode && (
-            rLower.indexOf('подписаться на канал') >= 0 ||
-            rLower.indexOf('subscribe to') >= 0 ||
-            rLower.indexOf('статические ссылки') >= 0 ||
-            rLower.indexOf('static links') >= 0
-          )) continue;
+          if (hasWatchSubNode) continue;
 
           var hasWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch video') >= 0;
-          var hasStrongWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0;
-          var parsedRowSec = parseTaskTimerSec(rText);
-          if (hasWatchSubNode || (hasStrongWatchPhrase && !hasLikeSubNode) || (hasWatchPhrase && !hasLikeSubNode && parsedRowSec > 0)) {
-            rawWatchRows.push(row);
-            continue;
-          }
-
           var hasLikePhrase = rLower.indexOf('поставить лайк') >= 0 || rLower.indexOf('like it') >= 0 || rLower.indexOf('put like') >= 0;
           if ((hasLikeSubNode || (!hasWatchPhrase && hasLikePhrase)) && rLower.indexOf('просмотр сайта') < 0) {
             rawLikeRows.push(row);
-          }
-        }
-
-        // Subtitle-ancestor fallback if Watch subtitles exist on screen but row filters dropped them
-        if (rawWatchRows.length === 0 && visibleWatchSubEls.length > 0) {
-          for (var vwIdx = 0; vwIdx < visibleWatchSubEls.length; vwIdx++) {
-            var subEl = visibleWatchSubEls[vwIdx];
-            var cur = subEl.parentElement;
-            var matchedRow = null;
-            for (var hop = 0; hop < 6 && cur && cur !== document.body; hop++) {
-              if (cur.tagName === 'TR' || (cur.id && (cur.id.indexOf('ads_') === 0 || cur.id.indexOf('ads-') === 0))) {
-                matchedRow = cur;
-                if (cur.querySelector('a, [onclick], span[class], span')) break;
-              }
-              if (!matchedRow && (cur.tagName === 'DIV' || cur.tagName === 'LI') && cur.querySelector('a, [onclick]')) {
-                matchedRow = cur;
-              }
-              cur = cur.parentElement;
-            }
-            if (matchedRow && !isExcludedRow(matchedRow) && countTaskSubNodes(matchedRow) <= 1 && rawWatchRows.indexOf(matchedRow) < 0) {
-              var mTxt = (matchedRow.innerText || '').toLowerCase();
-              if (/осталось\s*:|осталось\s+\d+/i.test(mTxt) || mTxt.indexOf('left:') >= 0 || mTxt.indexOf('подтвердить просмотр') >= 0 || mTxt.indexOf('confirm viewing') >= 0) {
-                continue;
-              }
-              rawWatchRows.push(matchedRow);
-            }
           }
         }
 
@@ -696,6 +686,7 @@ object AvisoJsScripts {
           watchDiag: watchDiag,
           firstTaskTimerSec: firstTaskTimerSec,
           balanceRub: balanceRub,
+          bodySample: bodyText.replace(/\s+/g, ' ').trim().slice(0, 220),
           clicked: clicked,
           clickedType: clickedType,
           clickedText: clickedText,
@@ -1501,82 +1492,51 @@ object AvisoJsScripts {
         }
 
         var rawWatchRows = [];
-        var allContainers = document.querySelectorAll('tr, div');
-        for (var r = 0; r < allContainers.length; r++) {
-          var row = allContainers[r];
-          if (row.tagName === 'DIV' && row.querySelectorAll && row.querySelectorAll('tr').length > 0) continue;
-          var rawRow = row.textContent || '';
-          if (rawRow.length < 8 || rawRow.length > 6000) continue;
-          var rawRowLow = rawRow.toLowerCase();
-          if (rawRowLow.indexOf('просмотр видеоролика') < 0 && rawRowLow.indexOf('watch the video') < 0 && rawRowLow.indexOf('просмотр видео') < 0 && rawRowLow.indexOf('watch video') < 0) continue;
-          if (isExcludedRow(row)) continue;
-          var rText = (row.innerText || '').trim();
-          if (!rText || rText.length > 1400) continue;
-          var rLower = rText.toLowerCase();
-          if (
-            rLower.indexOf('left:') >= 0 ||
-            /осталось\s*:|осталось\s+\d+\s*(?:сек|мин)/i.test(rLower) ||
-            rLower.indexOf('refuse to perform') >= 0 ||
-            rLower.indexOf('отказаться от выполнения') >= 0 ||
-            rLower.indexOf('задание не завершено') >= 0 ||
-            rLower.indexOf('продолжить просмотр') >= 0 ||
-            rLower.indexOf('continue watching') >= 0 ||
-            hasVisibleNodeText(row, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'задача выполнена', 'task completed', 'приступить к выполнению', 'начать выполнение'])
-          ) continue;
-          var hasWatchSubNode = false;
-          var hasLikeSubNode = false;
-          var taskSubCount = 0;
-          var sCheck = row.querySelectorAll('span, div, p, small');
-          for (var sc = 0; sc < sCheck.length; sc++) {
-            var scTxt = (sCheck[sc].innerText || sCheck[sc].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            if (scTxt === 'просмотр видеоролика' || scTxt === 'watch the video' || scTxt === 'просмотр видео' || scTxt === 'watch video') {
-              hasWatchSubNode = true;
-              if (scTxt === 'просмотр видеоролика' || scTxt === 'watch the video') taskSubCount++;
-            } else if (scTxt === 'поставить лайк' || scTxt === 'like it' || scTxt === 'put like') {
-              hasLikeSubNode = true;
-              taskSubCount++;
+        var secRegex = /(\d+)\s*(?:сек|sec)/i;
+        var subNodesAll = document.querySelectorAll('span, div, p, small');
+        for (var sf = 0; sf < subNodesAll.length; sf++) {
+          var sfEl = subNodesAll[sf];
+          var sfTxt = (sfEl.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (sfTxt !== 'просмотр видеоролика' && sfTxt !== 'watch the video') continue;
+          if (!isVisEl(sfEl)) continue;
+          var curF = sfEl.parentElement;
+          var bestRowF = null;
+          var bestAreaF = 999999999;
+          for (var hop = 1; hop <= 5 && curF && curF !== document.body; hop++) {
+            var tagF = curF.tagName;
+            if ((tagF === 'TR' || tagF === 'DIV') && !isExcludedRow(curF)) {
+              var fRect = curF.getBoundingClientRect();
+              if (fRect.height >= 24 && fRect.height <= 240 && fRect.width >= 100) {
+                var fTxt = (curF.innerText || '').trim();
+                if (fTxt && fTxt.length <= 1400 && secRegex.test(fTxt)) {
+                  var fLow = fTxt.toLowerCase();
+                  var hasExcludedF =
+                    /осталось|left:/i.test(fLow) ||
+                    fLow.indexOf('отказаться') >= 0 ||
+                    fLow.indexOf('refuse') >= 0 ||
+                    fLow.indexOf('задача выполнена') >= 0 ||
+                    fLow.indexOf('task completed') >= 0 ||
+                    fLow.indexOf('поставить лайк') >= 0 ||
+                    fLow.indexOf('like it') >= 0 ||
+                    fLow.indexOf('put like') >= 0 ||
+                    fLow.indexOf('подписаться') >= 0 ||
+                    fLow.indexOf('subscribe') >= 0 ||
+                    hasVisibleNodeText(curF, ['подтвердить просмотр', 'confirm viewing', 'подтвердить лайк', 'confirm like', 'подождите', 'please wait', 'продолжить просмотр', 'continue watching', 'приступить к выполнению', 'начать выполнение']);
+                  if (!hasExcludedF && countTaskSubNodes(curF) <= 1) {
+                    var areaF = fRect.width * fRect.height;
+                    if (areaF < bestAreaF) {
+                      bestAreaF = areaF;
+                      bestRowF = curF;
+                    }
+                    if (tagF === 'TR') break;
+                  }
+                }
+              }
             }
+            curF = curF.parentElement;
           }
-          if (row.tagName === 'DIV' && taskSubCount > 1) continue;
-          if (!hasWatchSubNode && (
-            rLower.indexOf('подписаться на канал') >= 0 ||
-            rLower.indexOf('subscribe to') >= 0 ||
-            rLower.indexOf('статические ссылки') >= 0 ||
-            rLower.indexOf('static links') >= 0
-          )) continue;
-          var hasWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch video') >= 0;
-          var hasStrongWatchPhrase = rLower.indexOf('просмотр видеоролика') >= 0 || rLower.indexOf('watch the video') >= 0;
-          var parsedRowSec = parseTaskTimerSec(rText);
-          if (!(hasWatchSubNode || (hasStrongWatchPhrase && !hasLikeSubNode) || (hasWatchPhrase && !hasLikeSubNode && parsedRowSec > 0))) continue;
-          rawWatchRows.push(row);
-        }
-
-        if (rawWatchRows.length === 0) {
-          var subNodesFallback = document.querySelectorAll('span, div, p, small');
-          for (var sf = 0; sf < subNodesFallback.length; sf++) {
-            var sfEl = subNodesFallback[sf];
-            var sfTxt = (sfEl.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            if ((sfTxt === 'просмотр видеоролика' || sfTxt === 'watch the video') && isVisEl(sfEl)) {
-              var curF = sfEl.parentElement;
-              var matchedRowF = null;
-              for (var hop = 0; hop < 6 && curF && curF !== document.body; hop++) {
-                if (curF.tagName === 'TR' || (curF.id && (curF.id.indexOf('ads_') === 0 || curF.id.indexOf('ads-') === 0))) {
-                  matchedRowF = curF;
-                  if (curF.querySelector('a, [onclick], span[class], span')) break;
-                }
-                if (!matchedRowF && (curF.tagName === 'DIV' || curF.tagName === 'LI') && curF.querySelector('a, [onclick]')) {
-                  matchedRowF = curF;
-                }
-                curF = curF.parentElement;
-              }
-              if (matchedRowF && !isExcludedRow(matchedRowF) && countTaskSubNodes(matchedRowF) <= 1 && rawWatchRows.indexOf(matchedRowF) < 0) {
-                var mfTxt = (matchedRowF.innerText || '').toLowerCase();
-                if (/осталось\s*:|осталось\s+\d+/i.test(mfTxt) || mfTxt.indexOf('left:') >= 0 || mfTxt.indexOf('подтвердить просмотр') >= 0 || mfTxt.indexOf('confirm viewing') >= 0) {
-                  continue;
-                }
-                rawWatchRows.push(matchedRowF);
-              }
-            }
+          if (bestRowF && rawWatchRows.indexOf(bestRowF) < 0) {
+            rawWatchRows.push(bestRowF);
           }
         }
 
@@ -2608,7 +2568,8 @@ object AvisoJsScripts {
           hasOrphanConfirm: hasOrphanConfirm,
           tasksCount: candidateRows.length,
           firstTaskTimerSec: firstTaskTimerSec,
-          balanceRub: balanceRub
+          balanceRub: balanceRub,
+          bodySample: bodyText.replace(/\s+/g, ' ').trim().slice(0, 220)
         });
       } catch (e) {
         return JSON.stringify({ error: String(e) });
@@ -3521,31 +3482,58 @@ object AvisoJsScripts {
     function collectSurfRows() {
       var viewingAnchor = findViewingSitesAnchor();
       var stopAnchor = viewingAnchor ? findStopSectionAnchor(viewingAnchor) : null;
-      var timerRegex = /(?:^|[^\d])(\d+)\s*(?:сек(?![а-яёa-z0-9])|sec(?![а-яёa-z0-9]))/i;
+      var timerRegex = /(\d+)\s*(?:сек|sec)/i;
       var rawRows = [];
-      var rows = document.querySelectorAll('tr, div');
-      for (var r = 0; r < rows.length; r++) {
-        var row = rows[r];
-        if (!row) continue;
-        var rawFast = row.textContent || '';
-        if (rawFast.length < 10 || rawFast.length > 650) continue;
-        var rawLow = rawFast.toLowerCase();
-        if (rawLow.indexOf('просмотр сайта') < 0 && rawLow.indexOf('view website') < 0 && rawLow.indexOf('view site') < 0 && rawLow.indexOf('view the site') < 0) continue;
-        if (!timerRegex.test(rawFast)) continue;
-        if (row.closest && row.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, [class*="static"], [id*="static"], [class*="banner"], [id*="banner"], [class*="promo"], [class*="honor"], .msg-box, [id*="message"]')) continue;
-        if (viewingAnchor && !isInViewingSection(row, viewingAnchor, stopAnchor)) continue;
-        if (!isVis(row)) continue;
-        var rRect = row.getBoundingClientRect();
-        if (rRect.width < 150 || rRect.height < 28 || rRect.height > 220) continue;
-        if (!row.querySelector('a, span[onclick], div[onclick], span[class], button')) continue;
-        var rText = (row.innerText || '').trim();
-        if (!rText || rText.length > 420 || !timerRegex.test(rText)) continue;
-        var rLower = rText.toLowerCase();
-        var rowClass = (row.className || '').toLowerCase();
-        if (rLower.indexOf('статические ссылки') >= 0 || rLower.indexOf('static links') >= 0 || rLower.indexOf('подписаться на канал') >= 0 || rLower.indexOf('subscribe to') >= 0 || rLower.indexOf('поставить лайк') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch the video') >= 0) continue;
-        if (rLower.indexOf('подтвердить просмотр') >= 0 || rLower.indexOf('confirm viewing') >= 0 || rLower.indexOf('просмотрено') >= 0 || rLower.indexOf('задача выполнена') >= 0 || rLower.indexOf('task completed') >= 0 || rLower.indexOf('осталось') >= 0 || rLower.indexOf('left:') >= 0 || rLower.indexOf('отказаться') >= 0 || rLower.indexOf('refuse') >= 0 || rLower.indexOf('подождите') >= 0 || rLower.indexOf('please wait') >= 0 || rLower.indexOf('задание не завершено') >= 0 || rLower.indexOf('проверка') >= 0 || rLower.indexOf('выполняется') >= 0 || rowClass.indexOf('completed') >= 0 || rowClass.indexOf('success') >= 0) continue;
-        if (rLower.indexOf('просмотр сайта') < 0 && rLower.indexOf('view website') < 0 && rLower.indexOf('view site') < 0 && rLower.indexOf('view the site') < 0) continue;
-        rawRows.push(row);
+      // Bottom-Up Surfing Row Finder: walk up 1..5 parent levels from visible
+      // "просмотр сайта" / "view website" / "view site" to smallest TR/DIV (height 24px-240px)
+      var subEls = document.querySelectorAll('span, div, p, small');
+      for (var s = 0; s < subEls.length; s++) {
+        var sub = subEls[s];
+        var subTxt = (sub.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (subTxt !== 'просмотр сайта' && subTxt !== 'view website' && subTxt !== 'view site' && subTxt !== 'view the site') continue;
+        if (!isVis(sub)) continue;
+        var cur = sub.parentElement;
+        var bestRow = null;
+        var bestArea = 999999999;
+        for (var hop = 1; hop <= 5 && cur && cur !== document.body; hop++) {
+          var tag = cur.tagName;
+          if (tag === 'TR' || tag === 'DIV') {
+            if (!(cur.closest && cur.closest('.sidebar, #sidebar, .left, #left, .right, #right, .right-col, .right-td, .board, nav, header, footer, [class*="static"], [id*="static"], [class*="banner"], [id*="banner"], [class*="promo"], [class*="honor"], .msg-box, [id*="message"]'))) {
+              if ((!viewingAnchor || isInViewingSection(cur, viewingAnchor, stopAnchor)) && isVis(cur)) {
+                var rRect = cur.getBoundingClientRect();
+                if (rRect.width >= 150 && rRect.height >= 24 && rRect.height <= 240 && cur.querySelector('a, span[onclick], div[onclick], span[class], button')) {
+                  var rText = (cur.innerText || '').trim();
+                  if (rText && rText.length <= 450 && timerRegex.test(rText)) {
+                    var rLower = rText.toLowerCase();
+                    var rowClass = (cur.className || '').toLowerCase();
+                    var isExcluded =
+                      rLower.indexOf('статические ссылки') >= 0 || rLower.indexOf('static links') >= 0 ||
+                      rLower.indexOf('подписаться на канал') >= 0 || rLower.indexOf('subscribe to') >= 0 ||
+                      rLower.indexOf('поставить лайк') >= 0 || rLower.indexOf('просмотр видео') >= 0 || rLower.indexOf('watch the video') >= 0 ||
+                      rLower.indexOf('подтвердить просмотр') >= 0 || rLower.indexOf('confirm viewing') >= 0 ||
+                      rLower.indexOf('просмотрено') >= 0 || rLower.indexOf('задача выполнена') >= 0 || rLower.indexOf('task completed') >= 0 ||
+                      /осталось|left:/i.test(rLower) || rLower.indexOf('отказаться') >= 0 || rLower.indexOf('refuse') >= 0 ||
+                      rLower.indexOf('подождите') >= 0 || rLower.indexOf('please wait') >= 0 ||
+                      rLower.indexOf('задание не завершено') >= 0 || rLower.indexOf('проверка') >= 0 || rLower.indexOf('выполняется') >= 0 ||
+                      rowClass.indexOf('completed') >= 0 || rowClass.indexOf('success') >= 0;
+                    if (!isExcluded) {
+                      var area = rRect.width * rRect.height;
+                      if (area < bestArea) {
+                        bestArea = area;
+                        bestRow = cur;
+                      }
+                      if (tag === 'TR') break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          cur = cur.parentElement;
+        }
+        if (bestRow && rawRows.indexOf(bestRow) < 0) {
+          rawRows.push(bestRow);
+        }
       }
       var candidateRows = [];
       for (var c1 = 0; c1 < rawRows.length; c1++) {
@@ -4237,7 +4225,8 @@ object AvisoJsScripts {
             firstTaskVw: firstTaskVw,
             firstTaskVh: firstTaskVh,
             rows: rowsMeta,
-            balanceRub: balanceRub
+            balanceRub: balanceRub,
+            bodySample: bodyText.replace(/\s+/g, ' ').trim().slice(0, 220)
           });
         } catch (e) {
           return JSON.stringify({ error: String(e) });

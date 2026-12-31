@@ -395,22 +395,29 @@ class WebViewManager(
       clean.endsWith(".woff2")
   }
 
-  private fun applyLowRamProfileToView(webView: WebView, lowRam: Boolean) {
+  private fun applyLowRamProfileToView(webView: WebView, isMain: Boolean, lowRam: Boolean) {
     runCatching {
-      webView.settings.loadsImagesAutomatically = !lowRam
-      webView.settings.blockNetworkImage = lowRam
-      webView.setLayerType(if (lowRam) View.LAYER_TYPE_NONE else View.LAYER_TYPE_HARDWARE, null)
+      if (isMain) {
+        webView.settings.loadsImagesAutomatically = true
+        webView.settings.blockNetworkImage = false
+        webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+      } else {
+        webView.settings.loadsImagesAutomatically = !lowRam
+        webView.settings.blockNetworkImage = lowRam
+        webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
+        webView.setLayerType(if (lowRam) View.LAYER_TYPE_NONE else View.LAYER_TYPE_HARDWARE, null)
+      }
     }
   }
 
   private fun applyLowRamProfileToAllWebViews() {
-    val applyBlock = {
+    val applyBlock: () -> Unit = {
       val lowRam = shouldUseLowRamProfile()
-      listOf(_mainWebView, _viewerWebView, _surfMainWebView, _surfViewerWebView).forEach { wv ->
-        if (wv != null) {
-          applyLowRamProfileToView(wv, lowRam)
-        }
-      }
+      _mainWebView?.let { applyLowRamProfileToView(it, isMain = true, lowRam = false) }
+      _surfMainWebView?.let { applyLowRamProfileToView(it, isMain = true, lowRam = false) }
+      _viewerWebView?.let { applyLowRamProfileToView(it, isMain = false, lowRam = lowRam) }
+      _surfViewerWebView?.let { applyLowRamProfileToView(it, isMain = false, lowRam = lowRam) }
     }
     if (Looper.myLooper() == Looper.getMainLooper()) {
       applyBlock()
@@ -473,7 +480,7 @@ class WebViewManager(
     webView.isFocusable = true
     webView.isFocusableInTouchMode = true
     webView.setBackgroundColor(Color.WHITE)
-    val lowRam = shouldUseLowRamProfile()
+    val lowRam = !isMain && shouldUseLowRamProfile()
     webView.setLayerType(if (lowRam) View.LAYER_TYPE_NONE else View.LAYER_TYPE_HARDWARE, null)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -546,7 +553,8 @@ class WebViewManager(
           )
         }
         // In background automation mode (not login/captcha), block heavy media on viewerWebView to keep RAM low
-        if (!isMain && !isSurf && shouldUseLowRamProfile() && isBlockedHeavyMediaUrl(url)) {
+        // Never block any aviso.bz requests or main/surfMain tabs
+        if (!isMain && !isSurf && !isAvisoHost(url) && shouldUseLowRamProfile() && isBlockedHeavyMediaUrl(url)) {
           return WebResourceResponse(
             "text/plain",
             "utf-8",
@@ -1132,6 +1140,8 @@ class WebViewManager(
           val newViewer = BackgroundSafeWebView(surfViewerContextWrapper, { keepBackgroundExecutionAlive })
           configureWebView(newViewer, isMain = false, isSurf = true)
           view?.settings?.userAgentString?.let { newViewer.settings.userAgentString = it }
+          CookieManager.getInstance().setAcceptThirdPartyCookies(newViewer, true)
+          CookieManager.getInstance().flush()
 
           _surfViewerWebView = newViewer
           lastSurfViewerError = null
@@ -1365,7 +1375,7 @@ class WebViewManager(
     uiContext: Context,
   ) {
     val safeActive = activeTab.coerceIn(0, 3)
-    val expectedViews = setOf(mainWebView, viewerWebView, surfMainWebView, surfViewerWebView)
+    val expectedViews = setOfNotNull(_mainWebView, _viewerWebView, _surfMainWebView, _surfViewerWebView)
     for (i in container.childCount - 1 downTo 0) {
       val child = container.getChildAt(i)
       if (child is WebView && child !in expectedViews) {
@@ -1373,6 +1383,8 @@ class WebViewManager(
       }
     }
     for (idx in 0..3) {
+      if (idx == 1 && _viewerWebView == null && safeActive != 1) continue
+      if (idx == 3 && _surfViewerWebView == null && safeActive != 3) continue
       val webView = webViewForTab(idx)
       val wrapper = wrapperForTab(idx)
       wrapper.baseContext = uiContext
@@ -1430,6 +1442,8 @@ class WebViewManager(
     // CRITICAL: NEVER call webView.onPause() or webView.pauseTimers()
     resumeTimersOnly()
   }
+
+  fun isUiHostAttached(): Boolean = activeUiHostFrame?.isAttachedToWindow == true
 
   fun attachContainerToServiceOverlay(
     overlayWrapper: FrameLayout,
@@ -1593,19 +1607,25 @@ class WebViewManager(
     } ?: ""
   }
 
-  suspend fun prepareViewerForNextTask(isSurf: Boolean) {
-    val prevErr = if (isSurf) lastSurfViewerError else lastViewerError
-    if (isSurf) {
-      lastSurfViewerError = null
-      lastRoutedSurfUrl = ""
-    } else {
-      lastViewerError = null
-    }
+  suspend fun destroyViewerWebView(isSurf: Boolean) {
     withContext(Dispatchers.Main) {
       if (isSurf) {
-        runCatching { _surfViewerWebView?.stopLoading() }
+        lastRoutedSurfUrl = ""
+        val deadSurf = _surfViewerWebView
+        _surfViewerWebView = null
+        _surfViewerUrl.value = "about:blank"
+        captchaAlertManager.clearTab(3)
+        if (deadSurf != null) {
+          runCatching {
+            (deadSurf.parent as? ViewGroup)?.removeView(deadSurf)
+            deadSurf.stopLoading()
+            deadSurf.clearHistory()
+            deadSurf.destroy()
+          }
+        }
+        _surfViewerVersion.value = _surfViewerVersion.value + 1
+        _webViewGeneration.value = _webViewGeneration.value + 1
       } else {
-        // Destroy viewerWebView completely after every completed task to free RAM
         val deadViewer = _viewerWebView
         _viewerWebView = null
         _viewerUrl.value = "about:blank"
@@ -1622,6 +1642,17 @@ class WebViewManager(
         _webViewGeneration.value = _webViewGeneration.value + 1
       }
     }
+  }
+
+  suspend fun prepareViewerForNextTask(isSurf: Boolean) {
+    val prevErr = if (isSurf) lastSurfViewerError else lastViewerError
+    if (isSurf) {
+      lastSurfViewerError = null
+      lastRoutedSurfUrl = ""
+    } else {
+      lastViewerError = null
+    }
+    destroyViewerWebView(isSurf = isSurf)
     val cfg = proxyManager.currentConfig.value
     if (cfg.enabled) {
       val errLower = prevErr?.lowercase().orEmpty()
@@ -1953,7 +1984,7 @@ class WebViewManager(
     mainHandler.post {
       runCatching {
         _mainWebView?.clearCache(false)
-        _mainWebView?.settings?.cacheMode = WebSettings.LOAD_NO_CACHE
+        _mainWebView?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
       }
     }
   }
